@@ -22,14 +22,21 @@
 
 #include <string>
 #include <vector>
+#include <memory>
 #include <fstream>
 #include <filesystem>
 #include <thread>
 #include <atomic>
 #include <algorithm>
+#include <cstring>
 #include "titanhub/compression.hpp"
 
 namespace {
+
+constexpr uint64_t MAX_EMBEDDED_COMP_SIZE   = 256ULL * 1024ULL * 1024ULL; // 256 MiB
+constexpr uint64_t MAX_EMBEDDED_UNCOMP_SIZE = 512ULL * 1024ULL * 1024ULL; // 512 MiB
+
+#define WM_APP_INSTALL_DONE (WM_APP + 1)
 
 #pragma pack(push, 1)
 struct PayloadFooter {
@@ -48,6 +55,20 @@ struct EmbeddedFile {
     uint32_t isCompressed{0};
 };
 
+bool IsSafeRelativeArchivePath(const std::string& name) {
+    if (name.empty() || name.size() > 1024) return false;
+    if (name.find('\0') != std::string::npos) return false;
+    if (name.front() == '/' || name.front() == '\\') return false;
+    if (name.find(':') != std::string::npos) return false;
+
+    std::filesystem::path p(name);
+    if (p.is_absolute() || p.has_root_name() || p.has_root_directory()) return false;
+    for (const auto& part : p) {
+        if (part == "..") return false;
+    }
+    return true;
+}
+
 bool ReadEmbeddedPayload(std::vector<EmbeddedFile>& outEntries) {
     wchar_t thisExe[MAX_PATH];
     if (GetModuleFileNameW(nullptr, thisExe, MAX_PATH) == 0) return false;
@@ -55,55 +76,101 @@ bool ReadEmbeddedPayload(std::vector<EmbeddedFile>& outEntries) {
     std::ifstream file(thisExe, std::ios::binary);
     if (!file.is_open()) return false;
 
+    file.clear();
     file.seekg(0, std::ios::end);
-    uint64_t fileSize = static_cast<uint64_t>(file.tellg());
-    if (fileSize < sizeof(PayloadFooter)) return false;
+    const std::streampos endPos = file.tellg();
+    if (endPos < static_cast<std::streampos>(sizeof(PayloadFooter))) return false;
+    const uint64_t fileSize = static_cast<uint64_t>(endPos);
 
-    file.seekg(fileSize - sizeof(PayloadFooter), std::ios::beg);
+    file.clear();
+    file.seekg(static_cast<std::streamoff>(fileSize - sizeof(PayloadFooter)), std::ios::beg);
     PayloadFooter footer{};
     file.read(reinterpret_cast<char*>(&footer), sizeof(footer));
+    if (file.gcount() != static_cast<std::streamsize>(sizeof(footer))) return false;
 
     if (std::memcmp(footer.magic, "TITANHUB_BUNDLE", 16) != 0) return false;
     if (footer.tocOffset >= fileSize || footer.payloadStart >= fileSize) return false;
 
-    file.seekg(footer.tocOffset, std::ios::beg);
+    file.clear();
+    file.seekg(static_cast<std::streamoff>(footer.tocOffset), std::ios::beg);
     uint32_t entryCount = 0;
     file.read(reinterpret_cast<char*>(&entryCount), sizeof(entryCount));
-    if (entryCount == 0 || entryCount > 256) return false;
+    if (file.gcount() != static_cast<std::streamsize>(sizeof(entryCount)) || entryCount == 0 || entryCount > 256) {
+        return false;
+    }
 
     outEntries.clear();
     for (uint32_t i = 0; i < entryCount; ++i) {
         uint32_t nameLen = 0;
         file.read(reinterpret_cast<char*>(&nameLen), sizeof(nameLen));
-        if (nameLen > 1024) return false;
+        if (file.gcount() != static_cast<std::streamsize>(sizeof(nameLen)) || nameLen == 0 || nameLen > 1024) {
+            return false;
+        }
         std::string name(nameLen, '\0');
-        file.read(name.data(), nameLen);
+        file.read(name.data(), static_cast<std::streamsize>(nameLen));
+        if (file.gcount() != static_cast<std::streamsize>(nameLen) || !IsSafeRelativeArchivePath(name)) {
+            return false;
+        }
 
         EmbeddedFile ent;
-        ent.name = name;
+        ent.name = std::move(name);
         file.read(reinterpret_cast<char*>(&ent.offset), sizeof(ent.offset));
         file.read(reinterpret_cast<char*>(&ent.compSize), sizeof(ent.compSize));
         file.read(reinterpret_cast<char*>(&ent.uncompSize), sizeof(ent.uncompSize));
         file.read(reinterpret_cast<char*>(&ent.isCompressed), sizeof(ent.isCompressed));
+        if (!file.good()) return false;
+
+        if (ent.compSize > MAX_EMBEDDED_COMP_SIZE || ent.uncompSize > MAX_EMBEDDED_UNCOMP_SIZE) {
+            return false;
+        }
+        if (ent.offset > fileSize || ent.compSize > fileSize - ent.offset) {
+            return false;
+        }
         outEntries.push_back(std::move(ent));
     }
     return !outEntries.empty();
 }
 
 bool ExtractEmbeddedFile(const EmbeddedFile& ent, const std::wstring& outPath) {
+    if (!IsSafeRelativeArchivePath(ent.name)) return false;
+    if (ent.compSize > MAX_EMBEDDED_COMP_SIZE || ent.uncompSize > MAX_EMBEDDED_UNCOMP_SIZE) return false;
+    if (outPath.empty()) return false;
+
+    std::filesystem::path p(outPath);
+    for (const auto& part : p) {
+        if (part == L"..") return false;
+    }
+
     wchar_t thisExe[MAX_PATH];
     if (GetModuleFileNameW(nullptr, thisExe, MAX_PATH) == 0) return false;
 
     std::ifstream file(thisExe, std::ios::binary);
     if (!file.is_open()) return false;
 
-    file.seekg(ent.offset, std::ios::beg);
-    std::vector<uint8_t> buffer(ent.compSize);
-    file.read(reinterpret_cast<char*>(buffer.data()), ent.compSize);
+    file.clear();
+    file.seekg(0, std::ios::end);
+    const std::streampos endPos = file.tellg();
+    if (endPos < 0) return false;
+    const uint64_t fileSize = static_cast<uint64_t>(endPos);
+
+    // Overflow-safe offset + compSize bounds check
+    if (ent.offset > fileSize || ent.compSize > fileSize - ent.offset) {
+        return false;
+    }
+
+    file.clear();
+    file.seekg(static_cast<std::streamoff>(ent.offset), std::ios::beg);
+    std::vector<uint8_t> buffer(static_cast<size_t>(ent.compSize));
+    if (ent.compSize > 0) {
+        file.read(reinterpret_cast<char*>(buffer.data()), static_cast<std::streamsize>(ent.compSize));
+        if (file.gcount() != static_cast<std::streamsize>(ent.compSize)) {
+            return false;
+        }
+    }
 
     std::vector<uint8_t> decompressed;
     if (ent.isCompressed) {
-        decompressed.resize(ent.uncompSize);
+        decompressed.resize(static_cast<size_t>(ent.uncompSize));
         if (!titanhub::CompressionEngine::DecompressLZ4(buffer, decompressed)) {
             return false;
         }
@@ -112,13 +179,14 @@ bool ExtractEmbeddedFile(const EmbeddedFile& ent, const std::wstring& outPath) {
     }
 
     std::error_code ec;
-    std::filesystem::path p(outPath);
     std::filesystem::create_directories(p.parent_path(), ec);
 
     std::ofstream out(p, std::ios::binary | std::ios::trunc);
     if (!out.is_open()) return false;
-    out.write(reinterpret_cast<const char*>(decompressed.data()), decompressed.size());
-    return true;
+    if (!decompressed.empty()) {
+        out.write(reinterpret_cast<const char*>(decompressed.data()), static_cast<std::streamsize>(decompressed.size()));
+    }
+    return out.good();
 }
 
 enum {
@@ -168,7 +236,10 @@ HBRUSH g_hDarkBrush{nullptr};
 
 ULONG_PTR g_gdiplusToken{0};
 std::wstring g_HeroImagePath;
-bool g_InstallFinished{false};
+std::unique_ptr<Gdiplus::Image> g_HeroImage;
+std::atomic<bool> g_InstallFinished{false};
+std::atomic<bool> g_InstallRunning{false};
+std::wstring g_InstalledDir;
 
 std::wstring GetModuleDir() {
     wchar_t path[MAX_PATH];
@@ -231,6 +302,12 @@ void DrawAspectFill(Gdiplus::Graphics& graphics, Gdiplus::Image* pImg, float tar
 }
 
 bool CreateShortcut(const std::wstring& targetPath, const std::wstring& shortcutPath, const std::wstring& description) {
+    HRESULT coHr = CoInitializeEx(nullptr, COINIT_APARTMENTTHREADED);
+    const bool shouldUninit = (coHr == S_OK || coHr == S_FALSE);
+    if (FAILED(coHr) && coHr != RPC_E_CHANGED_MODE) {
+        return false;
+    }
+
     IShellLinkW* psl = nullptr;
     HRESULT hr = CoCreateInstance(CLSID_ShellLink, nullptr, CLSCTX_INPROC_SERVER, IID_IShellLinkW, reinterpret_cast<void**>(&psl));
     if (SUCCEEDED(hr)) {
@@ -244,6 +321,10 @@ bool CreateShortcut(const std::wstring& targetPath, const std::wstring& shortcut
             ppf->Release();
         }
         psl->Release();
+    }
+
+    if (shouldUninit) {
+        CoUninitialize();
     }
     return SUCCEEDED(hr);
 }
@@ -347,6 +428,10 @@ bool PerformInstall(const std::wstring& dstDir, bool addPath, bool installWinFsp
     if (ReadEmbeddedPayload(embeddedFiles) && !embeddedFiles.empty()) {
         int idx = 0;
         for (const auto& ef : embeddedFiles) {
+            if (!IsSafeRelativeArchivePath(ef.name)) {
+                idx++;
+                continue;
+            }
             int pct = 25 + static_cast<int>((idx * 45) / embeddedFiles.size());
             std::wstring wName(ef.name.begin(), ef.name.end());
             setStatus(L"Extracting " + wName + L"...", pct);
@@ -454,6 +539,12 @@ LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam) {
             g_hDarkBrush = CreateSolidBrush(RGB(22, 22, 24));
 
             g_HeroImagePath = FindHeroImage();
+            if (!g_HeroImagePath.empty()) {
+                auto img = std::make_unique<Gdiplus::Image>(g_HeroImagePath.c_str());
+                if (img->GetLastStatus() == Gdiplus::Ok) {
+                    g_HeroImage = std::move(img);
+                }
+            }
 
             HWND hTitle = CreateWindowExW(0, L"STATIC", L"Titan Storage Hub Setup", WS_CHILD | WS_VISIBLE, 290, 22, 500, 28, hwnd, nullptr, g_hInstance, nullptr);
             SendMessageW(hTitle, WM_SETFONT, reinterpret_cast<WPARAM>(g_hFontTitle), TRUE);
@@ -519,11 +610,10 @@ LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam) {
             GetClientRect(hwnd, &clientRect);
             int height = clientRect.bottom - clientRect.top;
 
-            if (!g_HeroImagePath.empty()) {
+            if (g_HeroImage) {
                 Gdiplus::Graphics graphics(hdc);
                 graphics.SetInterpolationMode(Gdiplus::InterpolationModeHighQualityBicubic);
-                Gdiplus::Image heroImg(g_HeroImagePath.c_str());
-                DrawAspectFill(graphics, &heroImg, 0.0f, 0.0f, 260.0f, static_cast<float>(height));
+                DrawAspectFill(graphics, g_HeroImage.get(), 0.0f, 0.0f, 260.0f, static_cast<float>(height));
 
                 Gdiplus::SolidBrush vignette(Gdiplus::Color(220, 12, 14, 20));
                 graphics.FillRectangle(&vignette, 0, height - 70, 260, 70);
@@ -566,15 +656,34 @@ LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam) {
             int wmId = LOWORD(wParam);
             if (wmId == ID_BTN_CANCEL) {
                 PostQuitMessage(0);
+            } else if (wmId == ID_BTN_BROWSE) {
+                BROWSEINFOW bi{};
+                bi.hwndOwner = hwnd;
+                bi.lpszTitle = L"Select Titan Storage Hub Installation Directory:";
+                bi.ulFlags = BIF_RETURNONLYFSDIRS | BIF_NEWDIALOGSTYLE;
+                PIDLIST_ABSOLUTE pidl = SHBrowseForFolderW(&bi);
+                if (pidl) {
+                    wchar_t chosenPath[MAX_PATH]{};
+                    if (SHGetPathFromIDListW(pidl, chosenPath)) {
+                        SetWindowTextW(g_hEditDest, chosenPath);
+                    }
+                    CoTaskMemFree(pidl);
+                }
             } else if (wmId == ID_BTN_INSTALL) {
-                if (g_InstallFinished) {
+                if (g_InstallFinished.load(std::memory_order_acquire)) {
+                    std::wstring exePath = g_InstalledDir + L"\\titanstoragehub.exe";
+                    ShellExecuteW(hwnd, L"open", exePath.c_str(), nullptr, g_InstalledDir.c_str(), SW_SHOWNORMAL);
                     PostQuitMessage(0);
+                    return 0;
+                }
+                if (g_InstallRunning.exchange(true, std::memory_order_acq_rel)) {
                     return 0;
                 }
 
                 wchar_t destBuf[MAX_PATH]{};
                 GetWindowTextW(g_hEditDest, destBuf, MAX_PATH);
                 std::wstring dstDir(destBuf);
+                g_InstalledDir = dstDir;
 
                 bool addPath = (SendMessageW(g_hChkPath, BM_GETCHECK, 0, 0) == BST_CHECKED);
                 bool installWinFsp = (SendMessageW(g_hChkWinFsp, BM_GETCHECK, 0, 0) == BST_CHECKED);
@@ -585,18 +694,25 @@ LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam) {
                 EnableWindow(g_hBtnBrowse, FALSE);
                 EnableWindow(g_hEditDest, FALSE);
 
-                std::thread([=]() {
+                std::thread([hwnd, dstDir, addPath, installWinFsp, startMenu, desktop]() {
                     PerformInstall(dstDir, addPath, installWinFsp, startMenu, desktop, g_hProgress, g_hStaticStatus);
-                    g_InstallFinished = true;
-                    SetWindowTextW(g_hBtnInstall, L"Launch Hub");
-                    EnableWindow(g_hBtnInstall, TRUE);
-                    ShowWindow(g_hBtnCancel, SW_HIDE);
+                    g_InstallFinished.store(true, std::memory_order_release);
+                    g_InstallRunning.store(false, std::memory_order_release);
+                    PostMessageW(hwnd, WM_APP_INSTALL_DONE, 0, 0);
                 }).detach();
             }
             break;
         }
 
+        case WM_APP_INSTALL_DONE: {
+            SetWindowTextW(g_hBtnInstall, L"Launch Hub");
+            EnableWindow(g_hBtnInstall, TRUE);
+            ShowWindow(g_hBtnCancel, SW_HIDE);
+            return 0;
+        }
+
         case WM_DESTROY: {
+            g_HeroImage.reset();
             if (g_hFontTitle) DeleteObject(g_hFontTitle);
             if (g_hFontSub) DeleteObject(g_hFontSub);
             if (g_hFontNormal) DeleteObject(g_hFontNormal);
@@ -614,6 +730,9 @@ LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam) {
 int WINAPI wWinMain(HINSTANCE hInstance, HINSTANCE, PWSTR pCmdLine, int nCmdShow) {
     g_hInstance = hInstance;
 
+    HRESULT coHr = CoInitializeEx(nullptr, COINIT_APARTMENTTHREADED);
+    const bool shouldUninitCom = (coHr == S_OK || coHr == S_FALSE);
+
     Gdiplus::GdiplusStartupInput gdiplusStartupInput;
     Gdiplus::GdiplusStartup(&g_gdiplusToken, &gdiplusStartupInput, nullptr);
 
@@ -623,7 +742,9 @@ int WINAPI wWinMain(HINSTANCE hInstance, HINSTANCE, PWSTR pCmdLine, int nCmdShow
     if (cmdLine.find(L"/uninstall") != std::wstring::npos) {
         bool silent = (cmdLine.find(L"/silent") != std::wstring::npos || cmdLine.find(L"/quiet") != std::wstring::npos);
         bool res = PerformUninstall(silent);
+        g_HeroImage.reset();
         Gdiplus::GdiplusShutdown(g_gdiplusToken);
+        if (shouldUninitCom) CoUninitialize();
         return res ? 0 : 1;
     }
 
@@ -656,7 +777,9 @@ int WINAPI wWinMain(HINSTANCE hInstance, HINSTANCE, PWSTR pCmdLine, int nCmdShow
     );
 
     if (!g_hMainWnd) {
+        g_HeroImage.reset();
         Gdiplus::GdiplusShutdown(g_gdiplusToken);
+        if (shouldUninitCom) CoUninitialize();
         return 1;
     }
 
@@ -669,7 +792,9 @@ int WINAPI wWinMain(HINSTANCE hInstance, HINSTANCE, PWSTR pCmdLine, int nCmdShow
         DispatchMessageW(&msg);
     }
 
+    g_HeroImage.reset();
     Gdiplus::GdiplusShutdown(g_gdiplusToken);
+    if (shouldUninitCom) CoUninitialize();
     return static_cast<int>(msg.wParam);
 }
 

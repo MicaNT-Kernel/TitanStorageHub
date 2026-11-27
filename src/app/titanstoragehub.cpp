@@ -23,12 +23,14 @@
 
 #include <string>
 #include <vector>
+#include <memory>
 #include <thread>
 #include <atomic>
 #include <chrono>
 #include <filesystem>
 #include <sstream>
 #include <algorithm>
+#include <cstring>
 
 #include "titanhub/types.hpp"
 #include "titanhub/detector.hpp"
@@ -89,6 +91,7 @@ NavPage g_CurrentPage{PAGE_DRIVES};
 
 ULONG_PTR g_gdiplusToken{0};
 std::wstring g_HeroImagePath;
+std::unique_ptr<Gdiplus::Image> g_HeroImage;
 
 HFONT g_hFontTitle{nullptr};
 HFONT g_hFontHeader{nullptr};
@@ -152,6 +155,17 @@ std::wstring FindHeroImage() {
         if (std::filesystem::exists(c, ec)) return c;
     }
     return L"";
+}
+
+std::string FindFreeDriveLetter() {
+    const DWORD mask = GetLogicalDrives();
+    for (int c = 'Z'; c >= 'D'; --c) {
+        const DWORD bit = 1UL << (c - 'A');
+        if ((mask & bit) == 0) {
+            return std::string(1, static_cast<char>(c)) + ":";
+        }
+    }
+    return "T:";
 }
 
 void RefreshData() {
@@ -310,6 +324,12 @@ LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam) {
             g_hBrushSidebar = CreateSolidBrush(RGB(24, 24, 28));
 
             g_HeroImagePath = FindHeroImage();
+            if (!g_HeroImagePath.empty()) {
+                auto img = std::make_unique<Gdiplus::Image>(g_HeroImagePath.c_str());
+                if (img->GetLastStatus() == Gdiplus::Ok) {
+                    g_HeroImage = std::move(img);
+                }
+            }
 
             // Setup Navigation Buttons in Left Sidebar (x = 10, w = 220)
             int navY = 160;
@@ -429,12 +449,11 @@ LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam) {
             RECT rcSidebar{0, 0, 240, h};
             FillRect(hdc, &rcSidebar, g_hBrushSidebar);
 
-            // Top Left Brand Artwork / Header
-            if (!g_HeroImagePath.empty()) {
+            // Top Left Brand Artwork / Header (cached image — never reloaded per WM_PAINT)
+            if (g_HeroImage) {
                 Gdiplus::Graphics graphics(hdc);
                 graphics.SetInterpolationMode(Gdiplus::InterpolationModeHighQualityBicubic);
-                Gdiplus::Image heroImg(g_HeroImagePath.c_str());
-                DrawAspectFill(graphics, &heroImg, 0.0f, 0.0f, 240.0f, 135.0f);
+                DrawAspectFill(graphics, g_HeroImage.get(), 0.0f, 0.0f, 240.0f, 135.0f);
 
                 Gdiplus::SolidBrush overlay(Gdiplus::Color(200, 15, 15, 20));
                 graphics.FillRectangle(&overlay, 0, 95, 240, 40);
@@ -501,6 +520,108 @@ LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam) {
                 RefreshData();
                 std::wstring msg = L"Scan completed! Discovered " + std::to_wstring(g_ActiveVolumes.size()) + L" system drive(s) and physical partitions.";
                 MessageBoxW(hwnd, msg.c_str(), L"Scan Complete", MB_OK | MB_ICONINFORMATION);
+            } else if (id == ID_BTN_MOUNT_DRIVE) {
+                int sel = static_cast<int>(SendMessageW(g_hListVolumes, LB_GETCURSEL, 0, 0));
+                if (sel < 0 || sel >= static_cast<int>(g_ActiveVolumes.size())) {
+                    MessageBoxW(hwnd, L"Please select a volume from the list to mount.", L"Mount Volume", MB_OK | MB_ICONINFORMATION);
+                } else {
+                    VolumeInfo vol = g_ActiveVolumes[static_cast<size_t>(sel)];
+                    if (vol.isMounted && !vol.mountedDriveLetter.empty()) {
+                        std::wstring wDrive(vol.mountedDriveLetter.begin(), vol.mountedDriveLetter.end());
+                        MessageBoxW(hwnd, (L"Volume is already mounted at " + wDrive + L"\\").c_str(), L"Already Mounted", MB_OK | MB_ICONINFORMATION);
+                    } else {
+                        std::string targetDrive = FindFreeDriveLetter();
+                        std::string err;
+                        if (MultiEngineIpcManager::MountVolume(vol.format, vol.path, targetDrive, vol.activeSubvolume, err)) {
+                            std::wstring wDrive(targetDrive.begin(), targetDrive.end());
+                            MessageBoxW(hwnd, (L"Volume mounted successfully at " + wDrive + L"\\").c_str(), L"Mount Complete", MB_OK | MB_ICONINFORMATION);
+                            RefreshData();
+                        } else {
+                            std::wstring wErr(err.begin(), err.end());
+                            MessageBoxW(hwnd, (L"Failed to mount volume:\n" + wErr).c_str(), L"Mount Failed", MB_OK | MB_ICONERROR);
+                        }
+                    }
+                }
+            } else if (id == ID_BTN_UNMOUNT_DRIVE) {
+                int sel = static_cast<int>(SendMessageW(g_hListVolumes, LB_GETCURSEL, 0, 0));
+                if (sel < 0 || sel >= static_cast<int>(g_ActiveVolumes.size())) {
+                    MessageBoxW(hwnd, L"Please select a mounted volume from the list to unmount.", L"Unmount Volume", MB_OK | MB_ICONINFORMATION);
+                } else {
+                    VolumeInfo vol = g_ActiveVolumes[static_cast<size_t>(sel)];
+                    auto vhdIt = std::find_if(g_MountedVirtualDisks.begin(), g_MountedVirtualDisks.end(), [&](const VolumeInfo& v) {
+                        return v.path == vol.path && v.mountedDriveLetter == vol.mountedDriveLetter && v.activeSubvolume == vol.activeSubvolume;
+                    });
+                    if (vhdIt != g_MountedVirtualDisks.end()) {
+                        g_MountedVirtualDisks.erase(vhdIt);
+                        MessageBoxW(hwnd, L"Virtual disk volume detached successfully.", L"Unmount Complete", MB_OK | MB_ICONINFORMATION);
+                        RefreshData();
+                    } else if (!vol.isMounted || vol.mountedDriveLetter.empty()) {
+                        MessageBoxW(hwnd, L"The selected volume is not currently mounted.", L"Unmount Volume", MB_OK | MB_ICONINFORMATION);
+                    } else {
+                        std::string err;
+                        if (MultiEngineIpcManager::UnmountVolume(vol.format, vol.mountedDriveLetter, err)) {
+                            std::wstring wDrive(vol.mountedDriveLetter.begin(), vol.mountedDriveLetter.end());
+                            MessageBoxW(hwnd, (L"Volume " + wDrive + L"\\ unmounted successfully.").c_str(), L"Unmount Complete", MB_OK | MB_ICONINFORMATION);
+                            RefreshData();
+                        } else {
+                            std::wstring wErr(err.begin(), err.end());
+                            MessageBoxW(hwnd, (L"Failed to unmount volume:\n" + wErr).c_str(), L"Unmount Failed", MB_OK | MB_ICONERROR);
+                        }
+                    }
+                }
+            } else if (id == ID_BTN_RESTART_SVCS) {
+                SC_HANDLE scm = OpenSCManagerW(nullptr, nullptr, SC_MANAGER_CONNECT);
+                if (!scm) {
+                    MessageBoxW(hwnd, L"Unable to open Service Control Manager. Run Titan Storage Hub as Administrator to restart services.", L"Service Control Error", MB_OK | MB_ICONERROR);
+                } else {
+                    int restarted = 0;
+                    int failed = 0;
+                    int accessDenied = 0;
+                    for (const auto& spec : MultiEngineIpcManager::GetServiceSpecs()) {
+                        std::wstring wSvcId(spec.serviceId, spec.serviceId + std::strlen(spec.serviceId));
+                        SC_HANDLE svc = OpenServiceW(scm, wSvcId.c_str(), SERVICE_STOP | SERVICE_START | SERVICE_QUERY_STATUS);
+                        if (!svc) {
+                            if (GetLastError() == ERROR_ACCESS_DENIED) {
+                                ++accessDenied;
+                            }
+                            continue;
+                        }
+
+                        SERVICE_STATUS_PROCESS ssp{};
+                        DWORD bytesNeeded = 0;
+                        if (QueryServiceStatusEx(svc, SC_STATUS_PROCESS_INFO, reinterpret_cast<LPBYTE>(&ssp), sizeof(ssp), &bytesNeeded)) {
+                            if (ssp.dwCurrentState != SERVICE_STOPPED && ssp.dwCurrentState != SERVICE_STOP_PENDING) {
+                                SERVICE_STATUS stopStatus{};
+                                ControlService(svc, SERVICE_CONTROL_STOP, &stopStatus);
+                            }
+                            for (int waitIter = 0; waitIter < 30; ++waitIter) {
+                                if (!QueryServiceStatusEx(svc, SC_STATUS_PROCESS_INFO, reinterpret_cast<LPBYTE>(&ssp), sizeof(ssp), &bytesNeeded)) {
+                                    break;
+                                }
+                                if (ssp.dwCurrentState == SERVICE_STOPPED) break;
+                                Sleep(100);
+                            }
+                        }
+
+                        if (StartServiceW(svc, 0, nullptr) || GetLastError() == ERROR_SERVICE_ALREADY_RUNNING) {
+                            ++restarted;
+                        } else {
+                            ++failed;
+                        }
+                        CloseServiceHandle(svc);
+                    }
+                    CloseServiceHandle(scm);
+                    RefreshData();
+
+                    std::wstringstream wss;
+                    wss << L"Titan service restart completed.\n"
+                        << L"Restarted: " << restarted << L"\n"
+                        << L"Failed: " << failed;
+                    if (accessDenied > 0) {
+                        wss << L"\nAccess Denied: " << accessDenied << L" (Administrator privileges required)";
+                    }
+                    MessageBoxW(hwnd, wss.str().c_str(), L"Titan Services", MB_OK | (failed > 0 || accessDenied > 0 ? MB_ICONWARNING : MB_ICONINFORMATION));
+                }
             } else if (id == ID_BTN_RUN_SCRUB) {
                 MessageBoxW(hwnd, L"Initiated background integrity scrub across all active storage mounts.\nResults will update in the Health monitor.", L"Scrubber Started", MB_OK | MB_ICONINFORMATION);
             } else if (id == ID_BTN_SNAPSHOT) {
@@ -637,6 +758,7 @@ LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam) {
                             case FsFormat::Ext3:
                             case FsFormat::Ext2:  selectIdx = 6; break;
                             case FsFormat::XFS:   selectIdx = 7; break;
+                            case FsFormat::F2FS:  selectIdx = 8; break;
                             default: break;
                         }
                         SendMessageW(g_hComboFmtType, CB_SETCURSEL, selectIdx, 0);
@@ -713,6 +835,7 @@ LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam) {
         case WM_DESTROY: {
             KillTimer(hwnd, 1);
             Shell_NotifyIconW(NIM_DELETE, &g_Nid);
+            g_HeroImage.reset();
             if (g_hFontTitle) DeleteObject(g_hFontTitle);
             if (g_hFontHeader) DeleteObject(g_hFontHeader);
             if (g_hFontBold) DeleteObject(g_hFontBold);
@@ -767,6 +890,7 @@ int WINAPI wWinMain(HINSTANCE hInstance, HINSTANCE, PWSTR, int nCmdShow) {
     );
 
     if (!g_hWndMain) {
+        g_HeroImage.reset();
         Gdiplus::GdiplusShutdown(g_gdiplusToken);
         return 1;
     }
@@ -780,6 +904,7 @@ int WINAPI wWinMain(HINSTANCE hInstance, HINSTANCE, PWSTR, int nCmdShow) {
         DispatchMessageW(&msg);
     }
 
+    g_HeroImage.reset();
     Gdiplus::GdiplusShutdown(g_gdiplusToken);
     return static_cast<int>(msg.wParam);
 }

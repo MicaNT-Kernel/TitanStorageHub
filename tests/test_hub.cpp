@@ -514,7 +514,10 @@ void TestVirtualDiskVhdDynamic() {
     bat[0] = titanhub::vhd::SwapBe32(static_cast<uint32_t>(block0SectorOffset)); // Block 0 allocated at sector 4
     bat[1] = 0xFFFFFFFF; // Block 1 unallocated / sparse
 
-    // 4. Block 0 Payload at 2560: Write a signature string
+    // 4. Block 0 Sector Bitmap at 2048: Mark sector 0 allocated (MSB-first bit 7 = 0x80)
+    fileBuf[2048] = 0x80;
+
+    // 5. Block 0 Payload at 2560: Write a signature string
     const char* testMsg = "TITAN_DYNAMIC_VHD_BLOCK0_DATA";
     std::memcpy(&fileBuf[2560], testMsg, std::strlen(testMsg));
 
@@ -882,6 +885,708 @@ void TestVirtualDiskQcow2() {
     fs::remove(qcow2Path);
 }
 
+void TestRegressionQcow2OflagCopiedAndHardening() {
+    std::cout << "\n=== TestRegressionQcow2OflagCopiedAndHardening ===\n";
+    fs::path tempDir = fs::temp_directory_path() / "titanhub_tests";
+    fs::create_directories(tempDir);
+
+    // 1. QCOW2 with OFLAG_COPIED (bit 63) set on both L1 and L2 entries (real QEMU images!)
+    {
+        fs::path qcow2Path = tempDir / "test_oflag_copied.qcow2";
+        constexpr uint64_t VIRTUAL_SIZE = 16 * 1024 * 1024;
+        constexpr uint32_t CLUSTER_BITS = 16; // 64 KiB
+        constexpr uint64_t CLUSTER_SIZE = 1ULL << CLUSTER_BITS;
+        constexpr uint64_t L1_OFFSET    = 65536;
+        constexpr uint64_t L2_OFFSET    = 131072;
+        constexpr uint64_t DATA_OFFSET  = 196608;
+
+        std::vector<uint8_t> data(DATA_OFFSET + CLUSTER_SIZE, 0);
+        auto* hdr = reinterpret_cast<titanhub::vhd::Qcow2Header*>(data.data());
+        hdr->magic = titanhub::vhd::SwapBe32(titanhub::vhd::QCOW2_MAGIC);
+        hdr->version = titanhub::vhd::SwapBe32(3);
+        hdr->clusterBits = titanhub::vhd::SwapBe32(CLUSTER_BITS);
+        hdr->size = titanhub::vhd::SwapBe64(VIRTUAL_SIZE);
+        hdr->l1Size = titanhub::vhd::SwapBe32(1);
+        hdr->l1TableOffset = titanhub::vhd::SwapBe64(L1_OFFSET);
+
+        // Set OFLAG_COPIED (bit 63) on BOTH L1 and L2 entries!
+        uint64_t l1Entry = L2_OFFSET | titanhub::vhd::QCOW2_OFLAG_COPIED;
+        uint64_t l2Entry = DATA_OFFSET | titanhub::vhd::QCOW2_OFLAG_COPIED;
+        uint64_t beL1 = titanhub::vhd::SwapBe64(l1Entry);
+        uint64_t beL2 = titanhub::vhd::SwapBe64(l2Entry);
+        std::memcpy(&data[L1_OFFSET], &beL1, sizeof(beL1));
+        std::memcpy(&data[L2_OFFSET], &beL2, sizeof(beL2));
+
+        const char* pattern = "QEMU_OFLAG_COPIED_VERIFIED_OK";
+        std::memcpy(&data[DATA_OFFSET], pattern, std::strlen(pattern));
+
+        std::ofstream out(qcow2Path, std::ios::binary);
+        out.write(reinterpret_cast<const char*>(data.data()), static_cast<std::streamsize>(data.size()));
+        out.close();
+
+        std::string err;
+        auto vdisk = titanhub::vhd::OpenVirtualDisk(qcow2Path, &err);
+        TEST_ASSERT(vdisk != nullptr, "QCOW2 with OFLAG_COPIED opened");
+        if (vdisk) {
+            char readBuf[64]{};
+            TEST_ASSERT(vdisk->ReadBytes(0, std::strlen(pattern), readBuf), "QCOW2 OFLAG_COPIED read succeeded");
+            TEST_ASSERT(std::string(readBuf) == pattern, "QCOW2 OFLAG_COPIED payload matches");
+
+            // Read clipped at virtual EOF, then read offset 0 again (verifies m_File.clear() EOF recovery)
+            std::vector<uint8_t> tailBuf(1024, 0xCC);
+            TEST_ASSERT(vdisk->ReadBytes(VIRTUAL_SIZE - 16, tailBuf.size(), tailBuf.data()), "QCOW2 clipped EOF read succeeded");
+            bool tailZeroed = true;
+            for (size_t i = 16; i < tailBuf.size(); ++i) {
+                if (tailBuf[i] != 0) { tailZeroed = false; break; }
+            }
+            TEST_ASSERT(tailZeroed, "QCOW2 clipped tail zero-filled");
+
+            std::memset(readBuf, 0, sizeof(readBuf));
+            TEST_ASSERT(vdisk->ReadBytes(0, std::strlen(pattern), readBuf), "QCOW2 subsequent read after EOF succeeded");
+            TEST_ASSERT(std::string(readBuf) == pattern, "QCOW2 data intact after EOF recovery");
+        }
+        vdisk.reset();
+        fs::remove(qcow2Path);
+    }
+
+    // 2. Reject oversized l1Size DoS (32 GiB allocation attempt)
+    {
+        fs::path qcow2Path = tempDir / "test_bad_l1size.qcow2";
+        std::vector<uint8_t> data(4096, 0);
+        auto* hdr = reinterpret_cast<titanhub::vhd::Qcow2Header*>(data.data());
+        hdr->magic = titanhub::vhd::SwapBe32(titanhub::vhd::QCOW2_MAGIC);
+        hdr->version = titanhub::vhd::SwapBe32(3);
+        hdr->clusterBits = titanhub::vhd::SwapBe32(16);
+        hdr->size = titanhub::vhd::SwapBe64(1048576);
+        hdr->l1Size = titanhub::vhd::SwapBe32(0xFFFFFFFFU);
+        hdr->l1TableOffset = titanhub::vhd::SwapBe64(512);
+
+        std::ofstream out(qcow2Path, std::ios::binary);
+        out.write(reinterpret_cast<const char*>(data.data()), static_cast<std::streamsize>(data.size()));
+        out.close();
+
+        std::string err;
+        auto vdisk = titanhub::vhd::OpenVirtualDisk(qcow2Path, &err);
+        TEST_ASSERT(vdisk == nullptr, "QCOW2 rejects malicious oversized l1Size");
+        fs::remove(qcow2Path);
+    }
+
+    // 3. Reject out-of-range clusterBits
+    {
+        fs::path qcow2Path = tempDir / "test_bad_cbits.qcow2";
+        std::vector<uint8_t> data(4096, 0);
+        auto* hdr = reinterpret_cast<titanhub::vhd::Qcow2Header*>(data.data());
+        hdr->magic = titanhub::vhd::SwapBe32(titanhub::vhd::QCOW2_MAGIC);
+        hdr->version = titanhub::vhd::SwapBe32(2);
+        hdr->clusterBits = titanhub::vhd::SwapBe32(30); // Invalid (> 21)
+        hdr->size = titanhub::vhd::SwapBe64(1048576);
+        hdr->l1Size = titanhub::vhd::SwapBe32(0);
+
+        std::ofstream out(qcow2Path, std::ios::binary);
+        out.write(reinterpret_cast<const char*>(data.data()), static_cast<std::streamsize>(data.size()));
+        out.close();
+
+        std::string err;
+        auto vdisk = titanhub::vhd::OpenVirtualDisk(qcow2Path, &err);
+        TEST_ASSERT(vdisk == nullptr, "QCOW2 rejects invalid clusterBits (> 21)");
+        fs::remove(qcow2Path);
+    }
+}
+
+void TestRegressionDynamicVhdSectorBitmapAndHardening() {
+    std::cout << "\n=== TestRegressionDynamicVhdSectorBitmapAndHardening ===\n";
+    fs::path tempDir = fs::temp_directory_path() / "titanhub_tests";
+    fs::create_directories(tempDir);
+
+    // 1. Allocated block with mixed sector bitmap bits: sector 0=1, sector 1=0 (stale 0xDE), sector 2=1
+    {
+        fs::path vhdPath = tempDir / "test_dyn_bitmap.vhd";
+        constexpr uint64_t VIRTUAL_SIZE = 2097152; // 2 MiB (1 block)
+        constexpr uint32_t BLOCK_SIZE = 2097152;
+        const uint64_t totalFileSize = 2560 + BLOCK_SIZE + 512;
+        std::vector<uint8_t> fileBuf(totalFileSize, 0);
+
+        auto* footer = reinterpret_cast<titanhub::vhd::VhdFooter*>(&fileBuf[0]);
+        std::memcpy(footer->cookie, titanhub::vhd::VHD_COOKIE_FOOTER, 8);
+        footer->features = titanhub::vhd::SwapBe32(0x00000002);
+        footer->fileFormatVersion = titanhub::vhd::SwapBe32(0x00010000);
+        footer->dataOffset = titanhub::vhd::SwapBe64(512);
+        footer->currentSize = titanhub::vhd::SwapBe64(VIRTUAL_SIZE);
+        footer->originalSize = titanhub::vhd::SwapBe64(VIRTUAL_SIZE);
+        footer->diskType = titanhub::vhd::SwapBe32(static_cast<uint32_t>(titanhub::vhd::VhdDiskType::Dynamic));
+
+        auto* dyn = reinterpret_cast<titanhub::vhd::VhdDynamicHeader*>(&fileBuf[512]);
+        std::memcpy(dyn->cookie, titanhub::vhd::VHD_COOKIE_DYNAMIC, 8);
+        dyn->dataOffset = 0xFFFFFFFFFFFFFFFFULL;
+        dyn->tableOffset = titanhub::vhd::SwapBe64(1536);
+        dyn->headerVersion = titanhub::vhd::SwapBe32(0x00010000);
+        dyn->maxTableEntries = titanhub::vhd::SwapBe32(1);
+        dyn->blockSize = titanhub::vhd::SwapBe32(BLOCK_SIZE);
+
+        uint32_t beBat0 = titanhub::vhd::SwapBe32(4); // Block 0 at sector 4 (offset 2048)
+        std::memcpy(&fileBuf[1536], &beBat0, 4);
+
+        // Bitmap at offset 2048: bit 7 (sector 0) = 1, bit 6 (sector 1) = 0, bit 5 (sector 2) = 1 -> 0xA0
+        fileBuf[2048] = 0xA0;
+
+        const char* sec0Msg = "ALLOCATED_SECTOR_0_DATA";
+        const char* sec2Msg = "ALLOCATED_SECTOR_2_DATA";
+        std::memcpy(&fileBuf[2560], sec0Msg, std::strlen(sec0Msg));
+        std::memset(&fileBuf[2560 + 512], 0xDE, 512); // Stale unallocated sector bytes on disk!
+        std::memcpy(&fileBuf[2560 + 1024], sec2Msg, std::strlen(sec2Msg));
+
+        std::memcpy(&fileBuf[2560 + BLOCK_SIZE], footer, 512);
+
+        std::ofstream out(vhdPath, std::ios::binary);
+        out.write(reinterpret_cast<const char*>(fileBuf.data()), static_cast<std::streamsize>(fileBuf.size()));
+        out.close();
+
+        std::string err;
+        auto vdisk = titanhub::vhd::OpenVirtualDisk(vhdPath, &err);
+        TEST_ASSERT(vdisk != nullptr, "Dynamic VHD bitmap test image opened");
+        if (vdisk) {
+            std::vector<uint8_t> buf(1536, 0x77);
+            TEST_ASSERT(vdisk->ReadBytes(0, buf.size(), buf.data()), "Dynamic VHD multi-sector read succeeded");
+            TEST_ASSERT(std::memcmp(buf.data(), sec0Msg, std::strlen(sec0Msg)) == 0, "Dynamic VHD sector 0 (bit=1) returns data");
+
+            bool sec1AllZero = true;
+            for (size_t i = 512; i < 1024; ++i) {
+                if (buf[i] != 0) { sec1AllZero = false; break; }
+            }
+            TEST_ASSERT(sec1AllZero, "Dynamic VHD sector 1 (bit=0) zero-filled instead of returning stale 0xDE bytes");
+            TEST_ASSERT(std::memcmp(buf.data() + 1024, sec2Msg, std::strlen(sec2Msg)) == 0, "Dynamic VHD sector 2 (bit=1) returns data");
+        }
+        vdisk.reset();
+        fs::remove(vhdPath);
+    }
+
+    // 2. Reject tiny (< 1024 bytes) Dynamic VHD without unsigned fileSize - 1024 underflow
+    {
+        fs::path vhdPath = tempDir / "test_tiny_dyn.vhd";
+        std::vector<uint8_t> fileBuf(512, 0);
+        auto* footer = reinterpret_cast<titanhub::vhd::VhdFooter*>(fileBuf.data());
+        std::memcpy(footer->cookie, titanhub::vhd::VHD_COOKIE_FOOTER, 8);
+        footer->dataOffset = titanhub::vhd::SwapBe64(512);
+        footer->currentSize = titanhub::vhd::SwapBe64(2097152);
+        footer->diskType = titanhub::vhd::SwapBe32(static_cast<uint32_t>(titanhub::vhd::VhdDiskType::Dynamic));
+
+        std::ofstream out(vhdPath, std::ios::binary);
+        out.write(reinterpret_cast<const char*>(fileBuf.data()), static_cast<std::streamsize>(fileBuf.size()));
+        out.close();
+
+        std::string err;
+        auto vdisk = titanhub::vhd::OpenVirtualDisk(vhdPath, &err);
+        TEST_ASSERT(vdisk == nullptr, "Dynamic VHD rejects file smaller than 1024 bytes");
+        fs::remove(vhdPath);
+    }
+}
+
+void TestRegressionRawDiskAndVmdkFlat() {
+    std::cout << "\n=== TestRegressionRawDiskAndVmdkFlat ===\n";
+    fs::path tempDir = fs::temp_directory_path() / "titanhub_tests";
+    fs::create_directories(tempDir);
+
+    // 1. Raw .img open, read, EOF recovery, and partition discovery
+    {
+        fs::path rawPath = tempDir / "test_raw_image.img";
+        constexpr uint64_t IMG_SIZE = 1048576; // 1 MiB
+        std::vector<uint8_t> img(IMG_SIZE, 0);
+        img[510] = 0x55;
+        img[511] = 0xAA;
+        img[446 + 4] = 0x0C; // FAT32 LBA
+        uint32_t startLba = 64;
+        uint32_t secCount = 1024;
+        std::memcpy(&img[446 + 8], &startLba, 4);
+        std::memcpy(&img[446 + 12], &secCount, 4);
+
+        const size_t partOff = static_cast<size_t>(startLba) * 512;
+        std::memcpy(&img[partOff + 0x52], "FAT32   ", 8);
+        std::memcpy(&img[partOff + 0x47], "RAW_FAT32  ", 11);
+
+        std::ofstream out(rawPath, std::ios::binary);
+        out.write(reinterpret_cast<const char*>(img.data()), static_cast<std::streamsize>(img.size()));
+        out.close();
+
+        std::string err;
+        auto vdisk = titanhub::vhd::OpenVirtualDisk(rawPath, &err);
+        TEST_ASSERT(vdisk != nullptr, "RawDisk .img opened via OpenVirtualDisk");
+        if (vdisk) {
+            TEST_ASSERT(vdisk->GetFormat() == titanhub::vhd::VirtualDiskFormat::RawImage, "RawDisk format is RawImage");
+            TEST_ASSERT(vdisk->GetVirtualSize() == IMG_SIZE, "RawDisk virtual size matches file size");
+
+            // Clip read past EOF then verify subsequent read succeeds
+            std::vector<uint8_t> clipBuf(1024, 0xFF);
+            TEST_ASSERT(vdisk->ReadBytes(IMG_SIZE - 32, clipBuf.size(), clipBuf.data()), "RawDisk clipped read succeeded");
+            TEST_ASSERT(clipBuf[32] == 0 && clipBuf[1023] == 0, "RawDisk clipped tail zero-filled");
+
+            auto parts = vdisk->DiscoverPartitions();
+            TEST_ASSERT(parts.size() == 1, "RawDisk discovered 1 MBR partition");
+            if (!parts.empty()) {
+                TEST_ASSERT(parts[0].detectedFs == titanhub::FsFormat::FAT32, "RawDisk detected FAT32 partition");
+                TEST_ASSERT(parts[0].fsLabel == "RAW_FAT32", "RawDisk extracted FAT32 label");
+            }
+        }
+        vdisk.reset();
+        fs::remove(rawPath);
+    }
+
+    // 2. VMDK Flat text descriptor + backing flat file
+    {
+        fs::path descPath = tempDir / "test_flat_disk.vmdk";
+        fs::path flatPath = tempDir / "test_flat_disk-flat.vmdk";
+
+        constexpr uint64_t SECTORS = 2048; // 1 MiB
+        std::vector<uint8_t> flatData(SECTORS * 512, 0);
+        const char* flatPattern = "VMDK_FLAT_EXTENT_VERIFIED";
+        std::memcpy(flatData.data() + 1024, flatPattern, std::strlen(flatPattern));
+
+        {
+            std::ofstream out(flatPath, std::ios::binary);
+            out.write(reinterpret_cast<const char*>(flatData.data()), static_cast<std::streamsize>(flatData.size()));
+        }
+        {
+            std::ofstream out(descPath, std::ios::binary);
+            out << "# Disk DescriptorFile\n"
+                << "version=1\n"
+                << "CID=fffffffe\n"
+                << "parentCID=ffffffff\n"
+                << "createType=\"monolithicFlat\"\n\n"
+                << "# Extent description\n"
+                << "RW " << SECTORS << " FLAT \"test_flat_disk-flat.vmdk\" 0\n";
+        }
+
+        std::string err;
+        auto vdisk = titanhub::vhd::OpenVirtualDisk(descPath, &err);
+        TEST_ASSERT(vdisk != nullptr, "VMDK flat text descriptor opened");
+        if (vdisk) {
+            TEST_ASSERT(vdisk->GetFormat() == titanhub::vhd::VirtualDiskFormat::VmdkFlat, "Format is VmdkFlat");
+            TEST_ASSERT(vdisk->GetVirtualSize() == SECTORS * 512, "VmdkFlat virtual size matches descriptor");
+            char buf[64]{};
+            TEST_ASSERT(vdisk->ReadBytes(1024, std::strlen(flatPattern), buf), "VmdkFlat read succeeded");
+            TEST_ASSERT(std::string(buf) == flatPattern, "VmdkFlat payload matches backing file");
+        }
+        vdisk.reset();
+        fs::remove(descPath);
+        fs::remove(flatPath);
+
+        // Path traversal in VMDK descriptor must be rejected
+        fs::path evilDescPath = tempDir / "test_evil_flat.vmdk";
+        {
+            std::ofstream out(evilDescPath, std::ios::binary);
+            out << "# Disk DescriptorFile\n"
+                << "RW 2048 FLAT \"../evil.raw\" 0\n";
+        }
+        auto evilDisk = titanhub::vhd::OpenVirtualDisk(evilDescPath, &err);
+        TEST_ASSERT(evilDisk == nullptr, "VMDK flat descriptor rejects path traversal (..)");
+        fs::remove(evilDescPath);
+    }
+}
+
+void TestRegressionGptValidAndMaliciousOverflow() {
+    std::cout << "\n=== TestRegressionGptValidAndMaliciousOverflow ===\n";
+    fs::path tempDir = fs::temp_directory_path() / "titanhub_tests";
+    fs::create_directories(tempDir);
+
+    // 1. Valid GPT partition table + Ext4 filesystem detection
+    {
+        fs::path gptPath = tempDir / "test_valid_gpt.raw";
+        constexpr uint64_t IMG_SIZE = 1048576; // 1 MiB
+        std::vector<uint8_t> img(IMG_SIZE, 0);
+
+        // Protective MBR (sysId = 0xEE)
+        img[510] = 0x55;
+        img[511] = 0xAA;
+        img[446 + 4] = 0xEE;
+
+        // GPT Header at LBA 1 (offset 512)
+        std::memcpy(&img[512], "EFI PART", 8);
+        uint64_t partEntryLba = 2;
+        uint32_t numEntries = 128;
+        uint32_t entrySize = 128;
+        std::memcpy(&img[512 + 72], &partEntryLba, 8);
+        std::memcpy(&img[512 + 80], &numEntries, 4);
+        std::memcpy(&img[512 + 84], &entrySize, 4);
+
+        // Partition entry 0 at LBA 2 (offset 1024)
+        img[1024] = 0xAF; // Non-zero Type GUID
+        uint64_t firstLba = 64;
+        uint64_t lastLba = 1087; // 1024 sectors
+        std::memcpy(&img[1024 + 32], &firstLba, 8);
+        std::memcpy(&img[1024 + 40], &lastLba, 8);
+
+        // Ext4 superblock inside partition 1
+        const size_t partOff = static_cast<size_t>(firstLba) * 512;
+        uint16_t extMagic = 0xEF53;
+        uint32_t incompat = 0x0040;
+        std::memcpy(&img[partOff + 0x438], &extMagic, 2);
+        std::memcpy(&img[partOff + 0x460], &incompat, 4);
+        std::memcpy(&img[partOff + 0x478], "GPT_EXT4", 8);
+
+        std::ofstream out(gptPath, std::ios::binary);
+        out.write(reinterpret_cast<const char*>(img.data()), static_cast<std::streamsize>(img.size()));
+        out.close();
+
+        auto vdisk = titanhub::vhd::OpenVirtualDisk(gptPath);
+        TEST_ASSERT(vdisk != nullptr, "Valid GPT .raw disk opened");
+        if (vdisk) {
+            auto parts = vdisk->DiscoverPartitions();
+            TEST_ASSERT(parts.size() == 1, "Valid GPT discovered 1 partition");
+            if (!parts.empty()) {
+                TEST_ASSERT(parts[0].isGpt, "Partition marked as GPT");
+                TEST_ASSERT(parts[0].startSector == 64 && parts[0].sectorCount == 1024, "GPT LBA range matches");
+                TEST_ASSERT(parts[0].detectedFs == titanhub::FsFormat::Ext4, "GPT partition detected Ext4");
+                TEST_ASSERT(parts[0].fsLabel == "GPT_EXT4", "GPT partition label extracted");
+            }
+        }
+        vdisk.reset();
+        fs::remove(gptPath);
+    }
+
+    // 2. Malicious GPT with sizeofPartitionEntry * numPartitionEntries 32-bit overflow
+    {
+        fs::path gptPath = tempDir / "test_malicious_gpt.raw";
+        std::vector<uint8_t> img(65536, 0);
+        img[510] = 0x55;
+        img[511] = 0xAA;
+        img[446 + 4] = 0xEE;
+
+        std::memcpy(&img[512], "EFI PART", 8);
+        uint64_t partEntryLba = 2;
+        uint32_t numEntries = 128;
+        uint32_t maliciousEntrySize = 0x02000080U; // 128 * 0x02000080 wraps 32-bit to 0x4000!
+        std::memcpy(&img[512 + 72], &partEntryLba, 8);
+        std::memcpy(&img[512 + 80], &numEntries, 4);
+        std::memcpy(&img[512 + 84], &maliciousEntrySize, 4);
+
+        std::ofstream out(gptPath, std::ios::binary);
+        out.write(reinterpret_cast<const char*>(img.data()), static_cast<std::streamsize>(img.size()));
+        out.close();
+
+        auto vdisk = titanhub::vhd::OpenVirtualDisk(gptPath);
+        TEST_ASSERT(vdisk != nullptr, "Malicious GPT image opened as RawDisk");
+        if (vdisk) {
+            auto parts = vdisk->DiscoverPartitions();
+            TEST_ASSERT(parts.empty(), "Malicious GPT sizeofPartitionEntry overflow rejected cleanly");
+        }
+        vdisk.reset();
+        fs::remove(gptPath);
+    }
+}
+
+void TestRegressionVhdxMetadataWraparoundAndHardening() {
+    std::cout << "\n=== TestRegressionVhdxMetadataWraparoundAndHardening ===\n";
+    fs::path tempDir = fs::temp_directory_path() / "titanhub_tests";
+    fs::create_directories(tempDir);
+
+    // VHDX with 32-bit metadata wraparound: offset=0xFFFFFFF0 + length=0x20 wraps to 0x10 in 32-bit!
+    {
+        fs::path vhdxPath = tempDir / "test_wrap_meta.vhdx";
+        constexpr uint64_t FILE_SIZE = 0x300000;
+        std::vector<uint8_t> vhdxData(FILE_SIZE, 0);
+
+        std::memcpy(&vhdxData[0], titanhub::vhd::VHDX_FILE_IDENTIFIER, 8);
+        auto* regHeader = reinterpret_cast<titanhub::vhd::VhdxRegionTableHeader*>(&vhdxData[0x30000]);
+        std::memcpy(regHeader->signature, titanhub::vhd::VHDX_REGION_SIGNATURE, 4);
+        regHeader->entryCount = 2;
+
+        std::memcpy(regHeader->entries[0].guid, titanhub::vhd::VHDX_BAT_GUID, 16);
+        regHeader->entries[0].fileOffset = 0x100000;
+        regHeader->entries[0].length = 65536;
+
+        std::memcpy(regHeader->entries[1].guid, titanhub::vhd::VHDX_METADATA_GUID, 16);
+        regHeader->entries[1].fileOffset = 0x200000;
+        regHeader->entries[1].length = 65536;
+
+        auto* metaHeader = reinterpret_cast<titanhub::vhd::VhdxMetadataTableHeader*>(&vhdxData[0x200000]);
+        std::memcpy(metaHeader->signature, titanhub::vhd::VHDX_METADATA_SIGNATURE, 8);
+        metaHeader->entryCount = 1;
+
+        auto* metaEntries = reinterpret_cast<titanhub::vhd::VhdxMetadataEntry*>(
+            &vhdxData[0x200000 + sizeof(titanhub::vhd::VhdxMetadataTableHeader)]
+        );
+        std::memcpy(metaEntries[0].itemId, titanhub::vhd::VHDX_META_DISK_SIZE_GUID, 16);
+        metaEntries[0].offset = 0xFFFFFFF0U;
+        metaEntries[0].length = 0x00000020U; // 32-bit sum == 0x10 <= 65536, 64-bit sum == 0x100000010 > 65536!
+
+        std::ofstream out(vhdxPath, std::ios::binary);
+        out.write(reinterpret_cast<const char*>(vhdxData.data()), static_cast<std::streamsize>(vhdxData.size()));
+        out.close();
+
+        std::string err;
+        auto vdisk = titanhub::vhd::OpenVirtualDisk(vhdxPath, &err);
+        TEST_ASSERT(vdisk == nullptr, "VHDX rejects 32-bit metadata offset+length wraparound");
+        fs::remove(vhdxPath);
+    }
+
+    // VHDX with invalid logicalSectorSize / non-power-of-2 blockSize
+    {
+        fs::path vhdxPath = tempDir / "test_bad_geom.vhdx";
+        constexpr uint64_t FILE_SIZE = 0x300000;
+        std::vector<uint8_t> vhdxData(FILE_SIZE, 0);
+
+        std::memcpy(&vhdxData[0], titanhub::vhd::VHDX_FILE_IDENTIFIER, 8);
+        auto* regHeader = reinterpret_cast<titanhub::vhd::VhdxRegionTableHeader*>(&vhdxData[0x30000]);
+        std::memcpy(regHeader->signature, titanhub::vhd::VHDX_REGION_SIGNATURE, 4);
+        regHeader->entryCount = 2;
+
+        std::memcpy(regHeader->entries[0].guid, titanhub::vhd::VHDX_BAT_GUID, 16);
+        regHeader->entries[0].fileOffset = 0x100000;
+        regHeader->entries[0].length = 65536;
+
+        std::memcpy(regHeader->entries[1].guid, titanhub::vhd::VHDX_METADATA_GUID, 16);
+        regHeader->entries[1].fileOffset = 0x200000;
+        regHeader->entries[1].length = 65536;
+
+        auto* metaHeader = reinterpret_cast<titanhub::vhd::VhdxMetadataTableHeader*>(&vhdxData[0x200000]);
+        std::memcpy(metaHeader->signature, titanhub::vhd::VHDX_METADATA_SIGNATURE, 8);
+        metaHeader->entryCount = 3;
+
+        auto* metaEntries = reinterpret_cast<titanhub::vhd::VhdxMetadataEntry*>(
+            &vhdxData[0x200000 + sizeof(titanhub::vhd::VhdxMetadataTableHeader)]
+        );
+        std::memcpy(metaEntries[0].itemId, titanhub::vhd::VHDX_META_DISK_SIZE_GUID, 16);
+        metaEntries[0].offset = 4096;
+        metaEntries[0].length = 8;
+        uint64_t vsz = 16777216;
+        std::memcpy(&vhdxData[0x200000 + 4096], &vsz, 8);
+
+        std::memcpy(metaEntries[1].itemId, titanhub::vhd::VHDX_META_SECTOR_SIZE_GUID, 16);
+        metaEntries[1].offset = 4112;
+        metaEntries[1].length = 4;
+        uint32_t badSectorSize = 1234; // Invalid! Must be 512 or 4096
+        std::memcpy(&vhdxData[0x200000 + 4112], &badSectorSize, 4);
+
+        std::memcpy(metaEntries[2].itemId, titanhub::vhd::VHDX_META_FILE_PARAMS_GUID, 16);
+        metaEntries[2].offset = 4128;
+        metaEntries[2].length = 8;
+        uint32_t badBlockSize = 3000000; // Non-power-of-2!
+        std::memcpy(&vhdxData[0x200000 + 4128], &badBlockSize, 4);
+
+        std::ofstream out(vhdxPath, std::ios::binary);
+        out.write(reinterpret_cast<const char*>(vhdxData.data()), static_cast<std::streamsize>(vhdxData.size()));
+        out.close();
+
+        std::string err;
+        auto vdisk = titanhub::vhd::OpenVirtualDisk(vhdxPath, &err);
+        TEST_ASSERT(vdisk == nullptr, "VHDX rejects invalid sectorSize and non-power-of-2 blockSize");
+        fs::remove(vhdxPath);
+    }
+}
+
+void TestRegressionVdiAndVmdkHardening() {
+    std::cout << "\n=== TestRegressionVdiAndVmdkHardening ===\n";
+    fs::path tempDir = fs::temp_directory_path() / "titanhub_tests";
+    fs::create_directories(tempDir);
+
+    // 1. VDI invalid sectorSize (non-power-of-2 / < 512) and huge totalBlocks
+    {
+        fs::path vdiPath = tempDir / "test_bad_vdi.vdi";
+        std::vector<uint8_t> data(4096, 0);
+        auto* hdr = reinterpret_cast<titanhub::vhd::VdiHeader*>(data.data());
+        hdr->signature = titanhub::vhd::VDI_IMAGE_SIGNATURE;
+        hdr->version = titanhub::vhd::VDI_VERSION_1_1;
+        hdr->sectorSize = 300; // Invalid!
+        hdr->blockSize = 1048576;
+        hdr->diskSize = 16777216;
+        hdr->totalBlocks = 0xFFFFFFFFU;
+        hdr->offsetBlocks = 512;
+
+        std::ofstream out(vdiPath, std::ios::binary);
+        out.write(reinterpret_cast<const char*>(data.data()), static_cast<std::streamsize>(data.size()));
+        out.close();
+
+        std::string err;
+        TEST_ASSERT(titanhub::vhd::OpenVirtualDisk(vdiPath, &err) == nullptr, "VDI rejects invalid sectorSize and oversized totalBlocks");
+        fs::remove(vdiPath);
+    }
+
+    // 2. VMDK Sparse capacity overflow (* 512) and huge numGTEsPerGT
+    {
+        fs::path vmdkPath = tempDir / "test_bad_vmdk.vmdk";
+        std::vector<uint8_t> data(4096, 0);
+        auto* hdr = reinterpret_cast<titanhub::vhd::VmdkSparseHeader*>(data.data());
+        hdr->magicNumber = titanhub::vhd::VMDK_SPARSE_MAGIC;
+        hdr->version = 1;
+        hdr->capacity = 0x0100000000000000ULL; // Overflows * 512!
+        hdr->grainSize = 128;
+        hdr->numGTEsPerGT = 0xFFFFFFFFU;
+        hdr->gdOffset = 4;
+
+        std::ofstream out(vmdkPath, std::ios::binary);
+        out.write(reinterpret_cast<const char*>(data.data()), static_cast<std::streamsize>(data.size()));
+        out.close();
+
+        std::string err;
+        TEST_ASSERT(titanhub::vhd::OpenVirtualDisk(vmdkPath, &err) == nullptr, "VMDK rejects capacity*512 overflow and huge numGTEsPerGT");
+        fs::remove(vmdkPath);
+    }
+}
+
+void TestRegressionDetectorBoundsAndZfs256K() {
+    std::cout << "\n=== TestRegressionDetectorBoundsAndZfs256K ===\n";
+    fs::path tempDir = fs::temp_directory_path() / "titanhub_tests";
+    fs::create_directories(tempDir);
+
+    // 1. Btrfs short-buffer (exact 0x10048 bytes: magic present, label field truncated!)
+    {
+        std::vector<uint8_t> shortBtrfs(0x10048, 0);
+        std::memcpy(shortBtrfs.data() + 0x10040, "_BHRfS_M", 8);
+        std::string label;
+        auto fmt = titanhub::DiskFormatDetector::DetectFormatFromBuffer(shortBtrfs, &label);
+        TEST_ASSERT(fmt == titanhub::FsFormat::Btrfs, "Btrfs detected safely in short 0x10048-byte buffer");
+        TEST_ASSERT(label == "Btrfs", "Btrfs short-buffer falls back to default label without heap over-read");
+    }
+
+    // 2. ZFS spa_version boundary (buffer ends at off + 8, must NOT read 11 bytes!)
+    {
+        std::vector<uint8_t> edgeBuf(512 + 8, 0);
+        std::memcpy(edgeBuf.data() + 512, "spa_vers", 8);
+        std::string label;
+        auto fmt = titanhub::DiskFormatDetector::DetectFormatFromBuffer(edgeBuf, &label);
+        TEST_ASSERT(fmt == titanhub::FsFormat::Unknown, "spa_version boundary check avoids 3-byte over-read");
+    }
+
+    // 3. ZFS Label 0 Uberblock at 0x20000 (128 KiB) via DetectFormat (256 KiB probe!)
+    {
+        fs::path zfsPath = tempDir / "test_zfs_uberblock_128k.img";
+        std::vector<uint8_t> zfsBuf(262144, 0);
+        uint64_t uberMagic = 0x00bab10cULL;
+        std::memcpy(zfsBuf.data() + 0x20000, &uberMagic, sizeof(uberMagic));
+
+        std::ofstream out(zfsPath, std::ios::binary);
+        out.write(reinterpret_cast<const char*>(zfsBuf.data()), static_cast<std::streamsize>(zfsBuf.size()));
+        out.close();
+
+        std::string label;
+        uint64_t totalBytes = 0;
+        auto fmt = titanhub::DiskFormatDetector::DetectFormat(zfsPath.string(), &label, &totalBytes);
+        TEST_ASSERT(fmt == titanhub::FsFormat::ZFS, "ZFS Label 0 Uberblock at 0x20000 detected via 256 KiB probe");
+        TEST_ASSERT(label == "ZFS Pool", "ZFS Label 0 Uberblock label matches");
+        TEST_ASSERT(totalBytes == 262144, "ZFS 256 KiB file size matches");
+        fs::remove(zfsPath);
+    }
+}
+
+void TestRegressionCompressionLz4AndRle() {
+    std::cout << "\n=== TestRegressionCompressionLz4AndRle ===\n";
+
+    // 1. LZ4 tiny inputs (< 12 bytes and boundary sizes 1..16)
+    bool allTinyOk = true;
+    for (size_t sz = 1; sz <= 16; ++sz) {
+        std::vector<uint8_t> src(sz);
+        for (size_t i = 0; i < sz; ++i) {
+            src[i] = static_cast<uint8_t>('A' + i);
+        }
+        std::vector<uint8_t> comp;
+        size_t cSize = titanhub::CompressionEngine::CompressLZ4(src, comp);
+        std::vector<uint8_t> decomp(sz, 0);
+        if (cSize == 0 || !titanhub::CompressionEngine::DecompressLZ4(comp, decomp) || decomp != src) {
+            allTinyOk = false;
+            break;
+        }
+    }
+    TEST_ASSERT(allTinyOk, "LZ4 tiny inputs (1..16 bytes) compress and decompress cleanly with zero UB");
+
+    // 2. LZ4 trailing literals preservation on all-identical buffer
+    {
+        std::vector<uint8_t> src(128, 0x5A);
+        std::vector<uint8_t> comp;
+        size_t cSize = titanhub::CompressionEngine::CompressLZ4(src, comp);
+        std::vector<uint8_t> decomp(src.size(), 0);
+        TEST_ASSERT(cSize > 0 && titanhub::CompressionEngine::DecompressLZ4(comp, decomp) && decomp == src,
+                    "LZ4 identical-byte stream preserves trailing literals and round-trips");
+    }
+
+    // 3. LZ4 corrupt offset == 0 and offset > (op - dst) rejected before pointer subtraction
+    {
+        std::vector<uint8_t> badZeroOffset = {0x10, 'A', 0x00, 0x00}; // 1 lit 'A', match offset=0
+        std::vector<uint8_t> out(16, 0);
+        TEST_ASSERT(!titanhub::CompressionEngine::DecompressLZ4(badZeroOffset, out),
+                    "LZ4 rejects offset == 0");
+
+        std::vector<uint8_t> badLargeOffset = {0x10, 'A', 0xF4, 0x01}; // 1 lit 'A', match offset=500 > 1
+        TEST_ASSERT(!titanhub::CompressionEngine::DecompressLZ4(badLargeOffset, out),
+                    "LZ4 rejects offset > (op - dst) safely without pointer underflow");
+    }
+
+    // 4. RLE bounds validation
+    {
+        std::vector<uint8_t> oddRle = {5, 'A', 3};
+        std::vector<uint8_t> dst(8, 0);
+        TEST_ASSERT(!titanhub::CompressionEngine::DecompressRLE(oddRle, dst), "RLE rejects odd-length stream");
+
+        std::vector<uint8_t> zeroRunRle = {0, 'A'};
+        TEST_ASSERT(!titanhub::CompressionEngine::DecompressRLE(zeroRunRle, dst), "RLE rejects run == 0");
+
+        std::vector<uint8_t> overflowRle = {20, 'A'};
+        TEST_ASSERT(!titanhub::CompressionEngine::DecompressRLE(overflowRle, dst), "RLE rejects run exceeding dst size");
+    }
+}
+
+void TestRegressionIpcProtocolAndJsonParser() {
+    std::cout << "\n=== TestRegressionIpcProtocolAndJsonParser ===\n";
+
+    // 1. TitanZFS IPC magic and command safety (NEVER cmd 6 = IpcCmdZpoolDestroy!)
+    const auto* zfsSpec = titanhub::MultiEngineIpcManager::FindServiceSpec(titanhub::FsFormat::ZFS);
+    TEST_ASSERT(zfsSpec != nullptr, "TitanZFS IPC spec found");
+    if (zfsSpec) {
+        TEST_ASSERT(zfsSpec->magic == 0x5A46534950433031ULL, "TitanZFS magic is ZFSIPC01 (0x5A46534950433031ULL)");
+        TEST_ASSERT(zfsSpec->cmdServiceStatus == 13 && zfsSpec->cmdServiceStatus != 6, "TitanZFS ServiceStatus is 13 (NEVER 6)");
+        TEST_ASSERT(zfsSpec->cmdMount == 11, "TitanZFS Mount command is 11");
+        TEST_ASSERT(zfsSpec->cmdUnmount == 12, "TitanZFS Unmount command is 12");
+        TEST_ASSERT(zfsSpec->cmdListMounts == 7, "TitanZFS ListMounts command is 7");
+    }
+
+    // 2. TitanReFS / TitanNTFS '|' delimiter and Ext2/Ext3 support
+    const auto* refsSpec = titanhub::MultiEngineIpcManager::FindServiceSpec(titanhub::FsFormat::ReFS);
+    const auto* ntfsSpec = titanhub::MultiEngineIpcManager::FindServiceSpec(titanhub::FsFormat::NTFS);
+    TEST_ASSERT(refsSpec != nullptr && refsSpec->argDelimiter == '|', "TitanReFS uses '|' delimiter");
+    TEST_ASSERT(ntfsSpec != nullptr && ntfsSpec->argDelimiter == '|', "TitanNTFS uses '|' delimiter");
+    if (refsSpec) {
+        std::string payload = titanhub::MultiEngineIpcManager::BuildMountPayload(*refsSpec, "\\\\.\\PhysicalDrive2", "R:", "rw");
+        TEST_ASSERT(payload == "\\\\.\\PhysicalDrive2|R:|rw", "TitanReFS BuildMountPayload uses '|' delimiter");
+    }
+
+    const auto* ext2Spec = titanhub::MultiEngineIpcManager::FindServiceSpec(titanhub::FsFormat::Ext2);
+    const auto* ext3Spec = titanhub::MultiEngineIpcManager::FindServiceSpec(titanhub::FsFormat::Ext3);
+    const auto* ext4Spec = titanhub::MultiEngineIpcManager::FindServiceSpec(titanhub::FsFormat::Ext4);
+    TEST_ASSERT(ext2Spec != nullptr && ext3Spec != nullptr && ext2Spec == ext4Spec && ext3Spec == ext4Spec,
+                "Ext2 and Ext3 resolve cleanly to TitanExt IPC service");
+
+    // 3. Plain-text OK and JSON response handling
+    TEST_ASSERT(titanhub::MultiEngineIpcManager::IsMountSuccessResponse("{\"status\":\"mounted\"}"), "JSON mounted accepted");
+    TEST_ASSERT(titanhub::MultiEngineIpcManager::IsMountSuccessResponse("OK"), "Plain-text OK accepted for mount");
+    TEST_ASSERT(titanhub::MultiEngineIpcManager::IsMountSuccessResponse("OK: mounted R:"), "Plain-text OK: accepted for mount");
+    TEST_ASSERT(!titanhub::MultiEngineIpcManager::IsMountSuccessResponse("ERR: busy"), "Error text rejected for mount");
+    TEST_ASSERT(titanhub::MultiEngineIpcManager::IsUnmountSuccessResponse("{\"status\":\"unmounted\"}"), "JSON unmounted accepted");
+    TEST_ASSERT(titanhub::MultiEngineIpcManager::IsUnmountSuccessResponse("OK|unmounted"), "Plain-text OK| accepted for unmount");
+
+    // 4. JSON mount parser per-object boundary clamping & npos safety
+    {
+        std::string json =
+            "{\"mounts\":["
+            "{\"drive\":\"R:\",\"device\":\"C:\\\\refs.img\",\"totalBytes\":1048576},"
+            "{\"drive\":\"B:\",\"device\":\"\\\\.\\PhysicalDrive1\",\"subvol\":\"@home\",\"totalBytes\":2097152}"
+            "]}";
+        std::vector<titanhub::VolumeInfo> mounts;
+        titanhub::MultiEngineIpcManager::ParseMountsJson(json, titanhub::FsFormat::Btrfs, mounts);
+        TEST_ASSERT(mounts.size() == 2, "JSON parser extracted both mount objects");
+        if (mounts.size() == 2) {
+            TEST_ASSERT(mounts[0].mountedDriveLetter == "R:" && mounts[0].activeSubvolume.empty(),
+                        "Object 0 does not steal subvol from Object 1 (per-object boundary clamped)");
+            TEST_ASSERT(mounts[0].totalBytes == 1048576, "Object 0 totalBytes parsed");
+            TEST_ASSERT(mounts[1].mountedDriveLetter == "B:" && mounts[1].activeSubvolume == "@home",
+                        "Object 1 subvol parsed cleanly");
+            TEST_ASSERT(mounts[1].totalBytes == 2097152, "Object 1 totalBytes parsed");
+        }
+
+        // Truncated/malformed JSON must not throw or crash
+        std::vector<titanhub::VolumeInfo> badMounts;
+        titanhub::MultiEngineIpcManager::ParseMountsJson("{\"mounts\":[{\"drive\":\"Z:", titanhub::FsFormat::ZFS, badMounts);
+        TEST_ASSERT(badMounts.empty(), "Truncated JSON handled safely without out_of_range");
+    }
+}
+
 int main() {
     std::cout << "=================================================\n";
     std::cout << "       Titan Storage Hub Unit Test Battery       \n";
@@ -899,6 +1604,18 @@ int main() {
     TestVirtualDiskVdi();
     TestVirtualDiskVmdk();
     TestVirtualDiskQcow2();
+    TestRegressionQcow2OflagCopiedAndHardening();
+    TestRegressionDynamicVhdSectorBitmapAndHardening();
+    TestRegressionRawDiskAndVmdkFlat();
+    TestRegressionGptValidAndMaliciousOverflow();
+    TestRegressionVhdxMetadataWraparoundAndHardening();
+    TestRegressionVdiAndVmdkHardening();
+    TestRegressionDetectorBoundsAndZfs256K();
+    TestRegressionCompressionLz4AndRle();
+    TestRegressionIpcProtocolAndJsonParser();
+
+    std::error_code ec;
+    fs::remove_all(fs::temp_directory_path() / "titanhub_tests", ec);
 
     std::cout << "\n-------------------------------------------------\n";
     if (g_failures == 0) {

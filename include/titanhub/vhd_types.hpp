@@ -153,6 +153,7 @@ struct VhdxMetadataTableHeader {
     uint16_t    entryCount;
     uint32_t    reserved2[5];
 };
+static_assert(sizeof(VhdxMetadataTableHeader) == 32, "VhdxMetadataTableHeader must be 32 bytes");
 
 struct VhdxMetadataEntry {
     uint8_t     itemId[16];            // GUID of metadata item
@@ -164,6 +165,7 @@ struct VhdxMetadataEntry {
     uint32_t    reserved : 29;
     uint32_t    reserved2;
 };
+static_assert(sizeof(VhdxMetadataEntry) == 32, "VhdxMetadataEntry must be 32 bytes");
 
 // VHDX BAT Entry Payload States
 enum VhdxPayloadBlockState : uint32_t {

@@ -2,7 +2,10 @@
 
 #include "titanhub/types.hpp"
 #include "titanhub/detector.hpp"
+#include <array>
+#include <charconv>
 #include <string>
+#include <string_view>
 #include <vector>
 #include <sstream>
 #include <iostream>
@@ -23,8 +26,241 @@ namespace titanhub {
 
 class MultiEngineIpcManager {
 public:
+    static constexpr uint32_t MAX_IPC_PAYLOAD_BYTES = 4U * 1024U * 1024U; // 4 MiB cap
+
+    struct ServiceIpcSpec {
+        FsFormat       format;
+        const char*    name;
+        const char*    serviceId;
+        const wchar_t* pipeName;
+        uint64_t       magic;
+        uint32_t       cmdServiceStatus;
+        uint32_t       cmdListMounts;
+        uint32_t       cmdMount;
+        uint32_t       cmdUnmount;
+        char           argDelimiter; // '|' for TitanReFS/TitanNTFS, ' ' for others
+    };
+
+    static const std::array<ServiceIpcSpec, 7>& GetServiceSpecs() noexcept {
+        static constexpr std::array<ServiceIpcSpec, 7> kSpecs{{
+            // TitanZFS: magic "ZFSIPC01" (0x5A46534950433031ULL)
+            // Command IDs: ServiceStatus=13, ListMounts=7, Mount=11, Unmount=12
+            // (NEVER send cmd 6 to TitanZFS — 6 is IpcCmdZpoolDestroy!)
+            {FsFormat::ZFS,   "TitanZFS",   "TitanZFS",   L"\\\\.\\pipe\\titanzfs_ipc",   0x5A46534950433031ULL, 13, 7, 11, 12, ' '},
+            {FsFormat::ReFS,  "TitanReFS",  "TitanReFS",  L"\\\\.\\pipe\\titanrefs_ipc",  0x5245465349504331ULL,  6, 7,  2,  3, '|'},
+            {FsFormat::NTFS,  "TitanNTFS",  "TitanNTFS",  L"\\\\.\\pipe\\titanntfs_ipc",  0x4E54465349504331ULL,  6, 7,  2,  3, '|'},
+            {FsFormat::Btrfs, "TitanBtrfs", "TitanBtrfs", L"\\\\.\\pipe\\titanbtrfs_ipc", 0x4254524653495031ULL,  6, 7,  2,  3, ' '},
+            {FsFormat::Ext4,  "TitanExt",   "TitanExt",   L"\\\\.\\pipe\\titanext_ipc",   0x4558543449504331ULL,  6, 7,  2,  3, ' '},
+            {FsFormat::XFS,   "TitanXFS",   "TitanXFS",   L"\\\\.\\pipe\\titanxfs_ipc",   0x58465349504331ULL,    6, 7,  2,  3, ' '},
+            {FsFormat::F2FS,  "TitanF2FS",  "TitanF2FS",  L"\\\\.\\pipe\\titanf2fs_ipc",  0x4632465349504331ULL,  6, 7,  2,  3, ' '}
+        }};
+        return kSpecs;
+    }
+
+    static const ServiceIpcSpec* FindServiceSpec(FsFormat fmt) noexcept {
+        FsFormat lookupFmt = fmt;
+        if (fmt == FsFormat::Ext2 || fmt == FsFormat::Ext3) {
+            lookupFmt = FsFormat::Ext4;
+        }
+        for (const auto& spec : GetServiceSpecs()) {
+            if (spec.format == lookupFmt) {
+                return &spec;
+            }
+        }
+        return nullptr;
+    }
+
+    static std::string BuildMountPayload(const ServiceIpcSpec& spec, const std::string& dev,
+                                         const std::string& drive, const std::string& extra) {
+        std::string req = dev;
+        req.push_back(spec.argDelimiter);
+        req += drive;
+        if (!extra.empty()) {
+            req.push_back(spec.argDelimiter);
+            req += extra;
+        }
+        return req;
+    }
+
+    static std::string BuildUnmountPayload(const ServiceIpcSpec& spec, const std::string& drive,
+                                           const std::string& extra = {}) {
+        std::string req = drive;
+        if (!extra.empty()) {
+            req.push_back(spec.argDelimiter);
+            req += extra;
+        }
+        return req;
+    }
+
+    static bool IsPlainTextOkResponse(std::string_view resp) noexcept {
+        size_t start = 0;
+        while (start < resp.size() && (resp[start] == ' ' || resp[start] == '\t' || resp[start] == '\r' || resp[start] == '\n')) {
+            ++start;
+        }
+        resp.remove_prefix(start);
+        if (resp.size() < 2) return false;
+        const char c0 = (resp[0] >= 'a' && resp[0] <= 'z') ? static_cast<char>(resp[0] - 32) : resp[0];
+        const char c1 = (resp[1] >= 'a' && resp[1] <= 'z') ? static_cast<char>(resp[1] - 32) : resp[1];
+        if (c0 != 'O' || c1 != 'K') return false;
+        if (resp.size() == 2) return true;
+        const char c2 = resp[2];
+        return c2 == ' ' || c2 == ':' || c2 == '|' || c2 == '\t' || c2 == '\r' || c2 == '\n';
+    }
+
+    static bool IsMountSuccessResponse(std::string_view resp) noexcept {
+        return resp.find("\"status\":\"mounted\"") != std::string_view::npos ||
+               resp.find("\"status\": \"mounted\"") != std::string_view::npos ||
+               resp.find("\"status\":\"ok\"") != std::string_view::npos ||
+               resp.find("\"status\": \"ok\"") != std::string_view::npos ||
+               IsPlainTextOkResponse(resp);
+    }
+
+    static bool IsUnmountSuccessResponse(std::string_view resp) noexcept {
+        return resp.find("\"status\":\"unmounted\"") != std::string_view::npos ||
+               resp.find("\"status\": \"unmounted\"") != std::string_view::npos ||
+               resp.find("\"status\":\"ok\"") != std::string_view::npos ||
+               resp.find("\"status\": \"ok\"") != std::string_view::npos ||
+               IsPlainTextOkResponse(resp);
+    }
+
+    static void ParseMountsJson(const std::string& resp, FsFormat fmt, std::vector<VolumeInfo>& outMounts) {
+        auto extractStringField = [](std::string_view obj, std::string_view key) -> std::string {
+            std::string pattern;
+            pattern.reserve(key.size() + 2);
+            pattern.push_back('"');
+            pattern.append(key);
+            pattern.push_back('"');
+
+            size_t pos = 0;
+            while ((pos = obj.find(pattern, pos)) != std::string_view::npos) {
+                pos += pattern.size();
+                while (pos < obj.size() && (obj[pos] == ' ' || obj[pos] == '\t')) ++pos;
+                if (pos >= obj.size() || obj[pos] != ':') continue;
+                ++pos;
+                while (pos < obj.size() && (obj[pos] == ' ' || obj[pos] == '\t')) ++pos;
+                if (pos >= obj.size() || obj[pos] != '"') return {};
+                const size_t valStart = pos + 1;
+                size_t valEnd = valStart;
+                while (valEnd < obj.size()) {
+                    if (obj[valEnd] == '"') {
+                        size_t bsCount = 0;
+                        size_t k = valEnd;
+                        while (k > valStart && obj[k - 1] == '\\') {
+                            ++bsCount;
+                            --k;
+                        }
+                        if ((bsCount % 2) == 0) {
+                            return std::string(obj.substr(valStart, valEnd - valStart));
+                        }
+                    }
+                    ++valEnd;
+                }
+                return {};
+            }
+            return {};
+        };
+
+        auto extractUint64Field = [](std::string_view obj, std::string_view key) -> uint64_t {
+            std::string pattern;
+            pattern.reserve(key.size() + 2);
+            pattern.push_back('"');
+            pattern.append(key);
+            pattern.push_back('"');
+
+            size_t pos = 0;
+            while ((pos = obj.find(pattern, pos)) != std::string_view::npos) {
+                pos += pattern.size();
+                while (pos < obj.size() && (obj[pos] == ' ' || obj[pos] == '\t')) ++pos;
+                if (pos >= obj.size() || obj[pos] != ':') continue;
+                ++pos;
+                while (pos < obj.size() && (obj[pos] == ' ' || obj[pos] == '\t')) ++pos;
+                if (pos >= obj.size()) return 0;
+                uint64_t val = 0;
+                const auto res = std::from_chars(obj.data() + pos, obj.data() + obj.size(), val);
+                return (res.ec == std::errc{}) ? val : 0;
+            }
+            return 0;
+        };
+
+        // Iterate leaf JSON objects `{ ... }` with strict per-object boundary clamping
+        const std::string_view sv(resp);
+        size_t i = 0;
+        while (i < sv.size()) {
+            if (sv[i] != '{') {
+                ++i;
+                continue;
+            }
+
+            const size_t objStart = i;
+            bool inString = false;
+            bool hasNestedObject = false;
+            size_t objEnd = std::string_view::npos;
+
+            for (size_t j = objStart + 1; j < sv.size(); ++j) {
+                const char c = sv[j];
+                if (c == '"') {
+                    size_t bsCount = 0;
+                    size_t k = j;
+                    while (k > objStart && sv[k - 1] == '\\') {
+                        ++bsCount;
+                        --k;
+                    }
+                    if ((bsCount % 2) == 0) {
+                        inString = !inString;
+                    }
+                } else if (!inString) {
+                    if (c == '{') {
+                        // Outer wrapper object (e.g. {"mounts":[{...}]}); advance to inner object
+                        hasNestedObject = true;
+                        i = j;
+                        break;
+                    }
+                    if (c == '}') {
+                        objEnd = j;
+                        break;
+                    }
+                }
+            }
+
+            if (hasNestedObject) {
+                continue;
+            }
+            if (objEnd == std::string_view::npos) {
+                // Truncated/unterminated object: stop safely
+                break;
+            }
+
+            const std::string_view obj = sv.substr(objStart, objEnd - objStart + 1);
+            std::string drive = extractStringField(obj, "drive");
+            if (!drive.empty()) {
+                std::string dev = extractStringField(obj, "device");
+                std::string subvol = extractStringField(obj, "subvol");
+                uint64_t totalBytes = extractUint64Field(obj, "totalBytes");
+
+                VolumeInfo vol;
+                vol.format = fmt;
+                vol.path = std::move(dev);
+                vol.mountedDriveLetter = std::move(drive);
+                vol.activeSubvolume = std::move(subvol);
+                vol.fileSystemName = FsFormatToString(fmt);
+                vol.driveType = "Titan Virtual (" + std::string(FsFormatToString(fmt)) + ")";
+                vol.totalBytes = totalBytes;
+                vol.isMounted = true;
+                vol.isPhysical = (vol.path.find("\\\\.\\") == 0);
+                outMounts.push_back(std::move(vol));
+            }
+
+            i = objEnd + 1;
+        }
+    }
+
     static bool SendPipeCommand(const std::wstring& pipeName, uint64_t magic, uint32_t cmd,
                                 const std::string& request, std::string& response, uint32_t timeoutMs = 2000) {
+        response.clear();
+        if (request.size() > MAX_IPC_PAYLOAD_BYTES) {
+            return false;
+        }
+
 #ifdef _WIN32
         if (!WaitNamedPipeW(pipeName.c_str(), timeoutMs)) {
             return false;
@@ -41,6 +277,34 @@ public:
         );
         if (hPipe == INVALID_HANDLE_VALUE) return false;
 
+        auto writeExact = [hPipe](const void* data, size_t len) -> bool {
+            const auto* ptr = static_cast<const uint8_t*>(data);
+            size_t totalWritten = 0;
+            while (totalWritten < len) {
+                DWORD chunkWritten = 0;
+                const DWORD toWrite = static_cast<DWORD>(len - totalWritten);
+                if (!WriteFile(hPipe, ptr + totalWritten, toWrite, &chunkWritten, nullptr) || chunkWritten == 0) {
+                    return false;
+                }
+                totalWritten += chunkWritten;
+            }
+            return true;
+        };
+
+        auto readExact = [hPipe](void* data, size_t len) -> bool {
+            auto* ptr = static_cast<uint8_t*>(data);
+            size_t totalRead = 0;
+            while (totalRead < len) {
+                DWORD chunkRead = 0;
+                const DWORD toRead = static_cast<DWORD>(len - totalRead);
+                if (!ReadFile(hPipe, ptr + totalRead, toRead, &chunkRead, nullptr) || chunkRead == 0) {
+                    return false;
+                }
+                totalRead += chunkRead;
+            }
+            return true;
+        };
+
 #pragma pack(push, 1)
         struct ReqHeader {
             uint64_t magic;
@@ -55,33 +319,33 @@ public:
 #pragma pack(pop)
 
         ReqHeader reqHdr{magic, cmd, static_cast<uint32_t>(request.size())};
-        DWORD written = 0;
-        if (!WriteFile(hPipe, &reqHdr, sizeof(reqHdr), &written, nullptr) || written != sizeof(reqHdr)) {
+        if (!writeExact(&reqHdr, sizeof(reqHdr))) {
             CloseHandle(hPipe);
             return false;
         }
 
-        if (!request.empty()) {
-            WriteFile(hPipe, request.data(), static_cast<DWORD>(request.size()), &written, nullptr);
+        if (!request.empty() && !writeExact(request.data(), request.size())) {
+            CloseHandle(hPipe);
+            return false;
         }
 
         RespHdr respHdr{};
-        DWORD readBytes = 0;
-        if (!ReadFile(hPipe, &respHdr, sizeof(respHdr), &readBytes, nullptr) || readBytes != sizeof(respHdr)) {
+        if (!readExact(&respHdr, sizeof(respHdr))) {
             CloseHandle(hPipe);
             return false;
         }
 
-        response.clear();
+        if (respHdr.magic != magic || respHdr.payloadLen > MAX_IPC_PAYLOAD_BYTES) {
+            CloseHandle(hPipe);
+            return false;
+        }
+
         if (respHdr.payloadLen > 0) {
             response.resize(respHdr.payloadLen);
-            DWORD total = 0;
-            while (total < respHdr.payloadLen) {
-                DWORD chunk = 0;
-                if (!ReadFile(hPipe, response.data() + total, respHdr.payloadLen - total, &chunk, nullptr) || chunk == 0) {
-                    break;
-                }
-                total += chunk;
+            if (!readExact(response.data(), respHdr.payloadLen)) {
+                response.clear();
+                CloseHandle(hPipe);
+                return false;
             }
         }
 
@@ -95,36 +359,22 @@ public:
 
     static void PollServices(std::vector<ServiceTelemetry>& outServices) {
         outServices.clear();
-
-        struct SvcDef {
-            const char* name;
-            const char* id;
-            const wchar_t* pipe;
-            uint64_t magic;
-        } svcs[] = {
-            {"TitanZFS",     "TitanZFS",     L"\\\\.\\pipe\\titanzfs_ipc",   0x5A465349504331ULL},
-            {"TitanReFS",    "TitanReFS",    L"\\\\.\\pipe\\titanrefs_ipc",  0x5245465349504331ULL},
-            {"TitanNTFS",    "TitanNTFS",    L"\\\\.\\pipe\\titanntfs_ipc",  0x4E54465349504331ULL},
-            {"TitanBtrfs",   "TitanBtrfs",   L"\\\\.\\pipe\\titanbtrfs_ipc", 0x4254524653495031ULL},
-            {"TitanExt",     "TitanExt",     L"\\\\.\\pipe\\titanext_ipc",   0x4558543449504331ULL},
-            {"TitanXFS",     "TitanXFS",     L"\\\\.\\pipe\\titanxfs_ipc",   0x58465349504331ULL},
-            {"TitanF2FS",    "TitanF2FS",    L"\\\\.\\pipe\\titanf2fs_ipc",  0x4632465349504331ULL}
-        };
+        const auto& specs = GetServiceSpecs();
 
 #ifdef _WIN32
         SC_HANDLE scm = OpenSCManagerW(nullptr, nullptr, SC_MANAGER_CONNECT);
 #endif
 
-        for (const auto& s : svcs) {
+        for (const auto& s : specs) {
             ServiceTelemetry st;
             st.name = s.name;
-            st.serviceId = s.id;
-            std::wstring wPipe(s.pipe);
+            st.serviceId = s.serviceId;
+            std::wstring wPipe(s.pipeName);
             st.pipeName = std::string(wPipe.begin(), wPipe.end());
 
 #ifdef _WIN32
             if (scm) {
-                std::wstring wId(s.id, s.id + std::strlen(s.id));
+                std::wstring wId(s.serviceId, s.serviceId + std::strlen(s.serviceId));
                 SC_HANDLE svc = OpenServiceW(scm, wId.c_str(), SERVICE_QUERY_STATUS);
                 if (svc) {
                     st.isInstalled = true;
@@ -137,17 +387,23 @@ public:
                 }
             }
 
-            // Probe pipe for live responsiveness
+            // Probe pipe for live responsiveness using each service's verified ServiceStatus command
             std::string resp;
-            if (SendPipeCommand(s.pipe, s.magic, 6 /* IpcCmdServiceStatus */, "", resp, 100)) {
+            if (SendPipeCommand(s.pipeName, s.magic, s.cmdServiceStatus, "", resp, 100)) {
                 st.isRunning = true;
-                if (resp.find("\"mountCount\":") != std::string::npos) {
-                    auto pos = resp.find("\"mountCount\":");
-                    st.mountCount = std::atoi(resp.c_str() + pos + 13);
+                const size_t pos = resp.find("\"mountCount\":");
+                if (pos != std::string::npos && pos + 13 < resp.size()) {
+                    const char* p = resp.data() + pos + 13;
+                    const char* end = resp.data() + resp.size();
+                    while (p < end && (*p == ' ' || *p == '\t')) ++p;
+                    uint32_t mc = 0;
+                    if (std::from_chars(p, end, mc).ec == std::errc{}) {
+                        st.mountCount = mc;
+                    }
                 }
             }
 #endif
-            outServices.push_back(st);
+            outServices.push_back(std::move(st));
         }
 
 #ifdef _WIN32
@@ -157,67 +413,12 @@ public:
 
     static void PollMountedVolumes(std::vector<VolumeInfo>& outMounts) {
         outMounts.clear();
+        const auto& specs = GetServiceSpecs();
 
-        struct SvcDef {
-            FsFormat fmt;
-            const wchar_t* pipe;
-            uint64_t magic;
-        } svcs[] = {
-            {FsFormat::ZFS,   L"\\\\.\\pipe\\titanzfs_ipc",   0x5A465349504331ULL},
-            {FsFormat::ReFS,  L"\\\\.\\pipe\\titanrefs_ipc",  0x5245465349504331ULL},
-            {FsFormat::NTFS,  L"\\\\.\\pipe\\titanntfs_ipc",  0x4E54465349504331ULL},
-            {FsFormat::Btrfs, L"\\\\.\\pipe\\titanbtrfs_ipc", 0x4254524653495031ULL},
-            {FsFormat::Ext4,  L"\\\\.\\pipe\\titanext_ipc",   0x4558543449504331ULL},
-            {FsFormat::XFS,   L"\\\\.\\pipe\\titanxfs_ipc",   0x58465349504331ULL},
-            {FsFormat::F2FS,  L"\\\\.\\pipe\\titanf2fs_ipc",  0x4632465349504331ULL}
-        };
-
-        for (const auto& s : svcs) {
+        for (const auto& s : specs) {
             std::string resp;
-            if (SendPipeCommand(s.pipe, s.magic, 7 /* IpcCmdListMounts */, "", resp, 250)) {
-                size_t pos = 0;
-                while ((pos = resp.find("{\"drive\":\"", pos)) != std::string::npos) {
-                    pos += 10;
-                    size_t driveEnd = resp.find('"', pos);
-                    std::string drive = resp.substr(pos, driveEnd - pos);
-
-                    std::string dev;
-                    size_t devPos = resp.find("\"device\":\"", driveEnd);
-                    if (devPos != std::string::npos) {
-                        devPos += 10;
-                        size_t devEnd = resp.find('"', devPos);
-                        dev = resp.substr(devPos, devEnd - devPos);
-                    }
-
-                    std::string subvol;
-                    size_t subPos = resp.find("\"subvol\":\"", driveEnd);
-                    if (subPos != std::string::npos) {
-                        subPos += 10;
-                        size_t subEnd = resp.find('"', subPos);
-                        subvol = resp.substr(subPos, subEnd - subPos);
-                    }
-
-                    uint64_t totalBytes = 0;
-                    size_t totPos = resp.find("\"totalBytes\":", driveEnd);
-                    if (totPos != std::string::npos) {
-                        totPos += 13;
-                        totalBytes = std::strtoull(resp.c_str() + totPos, nullptr, 10);
-                    }
-
-                    VolumeInfo vol;
-                    vol.format = s.fmt;
-                    vol.path = dev;
-                    vol.mountedDriveLetter = drive;
-                    vol.activeSubvolume = subvol;
-                    vol.fileSystemName = FsFormatToString(s.fmt);
-                    vol.driveType = "Titan Virtual (" + std::string(FsFormatToString(s.fmt)) + ")";
-                    vol.totalBytes = totalBytes;
-                    vol.isMounted = true;
-                    vol.isPhysical = (dev.find("\\\\.\\") == 0);
-                    outMounts.push_back(vol);
-
-                    pos = driveEnd;
-                }
+            if (SendPipeCommand(s.pipeName, s.magic, s.cmdListMounts, "", resp, 250)) {
+                ParseMountsJson(resp, s.format, outMounts);
             }
         }
     }
@@ -248,7 +449,7 @@ public:
                     if (tm.mountedDriveLetter == driveLetter) {
                         VolumeInfo augmented = tm;
                         augmented.driveType = "Titan Virtual (" + std::string(FsFormatToString(tm.format)) + ")";
-                        outVolumes.push_back(augmented);
+                        outVolumes.push_back(std::move(augmented));
                         isTitan = true;
                         break;
                     }
@@ -300,7 +501,7 @@ public:
                             default:              vol.driveType = "System Volume"; break;
                         }
 
-                        outVolumes.push_back(vol);
+                        outVolumes.push_back(std::move(vol));
                     }
                 }
 
@@ -320,7 +521,7 @@ public:
             if (!found) {
                 VolumeInfo v = tm;
                 v.driveType = "Titan Virtual (" + std::string(FsFormatToString(tm.format)) + ")";
-                outVolumes.push_back(v);
+                outVolumes.push_back(std::move(v));
             }
         }
 
@@ -340,7 +541,7 @@ public:
             );
 
             if (hDisk != INVALID_HANDLE_VALUE) {
-                std::vector<uint8_t> buffer(131072, 0);
+                std::vector<uint8_t> buffer(262144, 0); // 256 KiB for ZFS Uberblock detection
                 DWORD readBytes = 0;
                 if (ReadFile(hDisk, buffer.data(), static_cast<DWORD>(buffer.size()), &readBytes, nullptr) && readBytes >= 512) {
                     std::string label;
@@ -369,7 +570,7 @@ public:
                             if (DeviceIoControl(hDisk, IOCTL_DISK_GET_DRIVE_GEOMETRY_EX, nullptr, 0, &geom, sizeof(geom), &bytesReturned, nullptr)) {
                                 pVol.totalBytes = static_cast<uint64_t>(geom.DiskSize.QuadPart);
                             }
-                            outVolumes.push_back(pVol);
+                            outVolumes.push_back(std::move(pVol));
                         }
                     }
                 }
@@ -385,57 +586,47 @@ public:
 
     static bool MountVolume(FsFormat fmt, const std::string& dev, const std::string& drive,
                             const std::string& extra, std::string& err) {
-        const wchar_t* pipe = nullptr;
-        uint64_t magic = 0;
-        switch (fmt) {
-            case FsFormat::ZFS:   pipe = L"\\\\.\\pipe\\titanzfs_ipc";   magic = 0x5A465349504331ULL; break;
-            case FsFormat::ReFS:  pipe = L"\\\\.\\pipe\\titanrefs_ipc";  magic = 0x5245465349504331ULL; break;
-            case FsFormat::NTFS:  pipe = L"\\\\.\\pipe\\titanntfs_ipc";  magic = 0x4E54465349504331ULL; break;
-            case FsFormat::Btrfs: pipe = L"\\\\.\\pipe\\titanbtrfs_ipc"; magic = 0x4254524653495031ULL; break;
-            case FsFormat::Ext4:  pipe = L"\\\\.\\pipe\\titanext_ipc";   magic = 0x4558543449504331ULL; break;
-            case FsFormat::XFS:   pipe = L"\\\\.\\pipe\\titanxfs_ipc";   magic = 0x58465349504331ULL; break;
-            case FsFormat::F2FS:  pipe = L"\\\\.\\pipe\\titanf2fs_ipc";  magic = 0x4632465349504331ULL; break;
-            default: err = "Unsupported filesystem format."; return false;
+        const ServiceIpcSpec* spec = FindServiceSpec(fmt);
+        if (!spec) {
+            err = "Unsupported filesystem format.";
+            return false;
         }
 
-        std::string req = dev + " " + drive;
-        if (!extra.empty()) req += " " + extra;
-
+        const std::string req = BuildMountPayload(*spec, dev, drive, extra);
         std::string resp;
-        if (!SendPipeCommand(pipe, magic, 2 /* IpcCmdVolumeMount */, req, resp, 5000)) {
+        if (!SendPipeCommand(spec->pipeName, spec->magic, spec->cmdMount, req, resp, 5000)) {
             err = "Failed to communicate with service background daemon. Is the service running?";
             return false;
         }
 
-        if (resp.find("\"status\":\"mounted\"") != std::string::npos) {
+        if (IsMountSuccessResponse(resp)) {
             return true;
         }
 
-        err = resp;
+        err = resp.empty() ? "Service rejected mount request." : resp;
         return false;
     }
 
     static bool UnmountVolume(FsFormat fmt, const std::string& drive, std::string& err) {
-        const wchar_t* pipe = nullptr;
-        uint64_t magic = 0;
-        switch (fmt) {
-            case FsFormat::ZFS:   pipe = L"\\\\.\\pipe\\titanzfs_ipc";   magic = 0x5A465349504331ULL; break;
-            case FsFormat::ReFS:  pipe = L"\\\\.\\pipe\\titanrefs_ipc";  magic = 0x5245465349504331ULL; break;
-            case FsFormat::NTFS:  pipe = L"\\\\.\\pipe\\titanntfs_ipc";  magic = 0x4E54465349504331ULL; break;
-            case FsFormat::Btrfs: pipe = L"\\\\.\\pipe\\titanbtrfs_ipc"; magic = 0x4254524653495031ULL; break;
-            case FsFormat::Ext4:  pipe = L"\\\\.\\pipe\\titanext_ipc";   magic = 0x4558543449504331ULL; break;
-            case FsFormat::XFS:   pipe = L"\\\\.\\pipe\\titanxfs_ipc";   magic = 0x58465349504331ULL; break;
-            case FsFormat::F2FS:  pipe = L"\\\\.\\pipe\\titanf2fs_ipc";  magic = 0x4632465349504331ULL; break;
-            default: err = "Unsupported filesystem format."; return false;
+        const ServiceIpcSpec* spec = FindServiceSpec(fmt);
+        if (!spec) {
+            err = "Unsupported filesystem format.";
+            return false;
         }
 
+        const std::string req = BuildUnmountPayload(*spec, drive);
         std::string resp;
-        if (!SendPipeCommand(pipe, magic, 3 /* IpcCmdVolumeUnmount */, drive, resp, 5000)) {
+        if (!SendPipeCommand(spec->pipeName, spec->magic, spec->cmdUnmount, req, resp, 5000)) {
             err = "Failed to communicate with service daemon.";
             return false;
         }
 
-        return (resp.find("\"status\":\"unmounted\"") != std::string::npos);
+        if (IsUnmountSuccessResponse(resp)) {
+            return true;
+        }
+
+        err = resp.empty() ? "Service rejected unmount request." : resp;
+        return false;
     }
 };
 

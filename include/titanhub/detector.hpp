@@ -182,9 +182,11 @@ public:
         if (bytesRead >= 0x10048) {
             if (std::memcmp(buffer.data() + 0x10040, "_BHRfS_M", 8) == 0) {
                 if (outLabel) {
-                    char labelBuf[257]{0};
-                    std::memcpy(labelBuf, buffer.data() + 0x1012F, 256);
-                    *outLabel = cleanLabel(labelBuf, 256);
+                    if (bytesRead >= 0x1012F + 256) {
+                        char labelBuf[257]{0};
+                        std::memcpy(labelBuf, buffer.data() + 0x1012F, 256);
+                        *outLabel = cleanLabel(labelBuf, 256);
+                    }
                     if (outLabel->empty()) *outLabel = "Btrfs";
                 }
                 return FsFormat::Btrfs;
@@ -193,10 +195,13 @@ public:
 
         // 15. Check ZFS VDEV Label / Uberblock Magic
         for (size_t off = 0; off + 8 <= bytesRead; off += 512) {
-            uint64_t val = *reinterpret_cast<const uint64_t*>(buffer.data() + off);
-            if (val == 0x00bab10cULL || val == 0x0cb1ba0000000000ULL ||
-                std::memcmp(buffer.data() + off, "zfs_pool", 8) == 0 ||
-                std::memcmp(buffer.data() + off, "spa_version", 11) == 0) {
+            uint64_t val = 0;
+            std::memcpy(&val, buffer.data() + off, sizeof(val));
+            const bool isUberblockMagic = (val == 0x00bab10cULL || val == 0x0cb1ba0000000000ULL);
+            const bool isZfsPoolStr = (std::memcmp(buffer.data() + off, "zfs_pool", 8) == 0);
+            const bool isSpaVersionStr = (off + 11 <= bytesRead &&
+                                          std::memcmp(buffer.data() + off, "spa_version", 11) == 0);
+            if (isUberblockMagic || isZfsPoolStr || isSpaVersionStr) {
                 if (outLabel) *outLabel = "ZFS Pool";
                 return FsFormat::ZFS;
             }
@@ -209,7 +214,7 @@ public:
         if (outLabel) outLabel->clear();
         if (outTotalBytes) *outTotalBytes = 0;
 
-        std::vector<uint8_t> buffer(131072, 0); // 128 KiB buffer
+        std::vector<uint8_t> buffer(262144, 0); // 256 KiB buffer (covers ZFS Label 0 Uberblocks at 0x20000)
         size_t bytesRead = 0;
 
 #ifdef _WIN32
@@ -242,12 +247,16 @@ public:
         std::ifstream file(path, std::ios::binary);
         if (!file.is_open()) return FsFormat::Unknown;
 
-        file.read(reinterpret_cast<char*>(buffer.data()), buffer.size());
-        bytesRead = file.gcount();
+        file.read(reinterpret_cast<char*>(buffer.data()), static_cast<std::streamsize>(buffer.size()));
+        bytesRead = static_cast<size_t>(file.gcount());
 
         if (outTotalBytes) {
+            file.clear();
             file.seekg(0, std::ios::end);
-            *outTotalBytes = static_cast<uint64_t>(file.tellg());
+            const std::streampos endPos = file.tellg();
+            if (endPos >= 0) {
+                *outTotalBytes = static_cast<uint64_t>(endPos);
+            }
         }
 #endif
 

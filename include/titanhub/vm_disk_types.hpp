@@ -86,6 +86,11 @@ static_assert(sizeof(VmdkSparseHeader) == 512, "VmdkSparseHeader must be 512 byt
 // ============================================================================
 
 constexpr uint32_t QCOW2_MAGIC = 0x514649fb; // "QFI\xfb"
+constexpr uint64_t QCOW2_OFLAG_COPIED     = 1ULL << 63;
+constexpr uint64_t QCOW2_OFLAG_COMPRESSED = 1ULL << 62;
+constexpr uint64_t QCOW2_OFLAG_ZERO       = 1ULL;
+constexpr uint64_t QCOW2_L1_OFFSET_MASK   = 0x00FFFFFFFFFFFE00ULL;
+constexpr uint64_t QCOW2_L2_OFFSET_MASK   = 0x00FFFFFFFFFFFE00ULL;
 
 struct Qcow2Header {
     uint32_t    magic;                 // QCOW2_MAGIC (0x514649fb)
