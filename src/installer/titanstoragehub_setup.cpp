@@ -36,7 +36,8 @@ namespace {
 constexpr uint64_t MAX_EMBEDDED_COMP_SIZE   = 256ULL * 1024ULL * 1024ULL; // 256 MiB
 constexpr uint64_t MAX_EMBEDDED_UNCOMP_SIZE = 512ULL * 1024ULL * 1024ULL; // 512 MiB
 
-#define WM_APP_INSTALL_DONE (WM_APP + 1)
+#define WM_APP_INSTALL_DONE     (WM_APP + 1)
+#define WM_APP_INSTALL_PROGRESS (WM_APP + 2)
 
 #pragma pack(push, 1)
 struct PayloadFooter {
@@ -239,7 +240,16 @@ std::wstring g_HeroImagePath;
 std::unique_ptr<Gdiplus::Image> g_HeroImage;
 std::atomic<bool> g_InstallFinished{false};
 std::atomic<bool> g_InstallRunning{false};
+std::atomic<bool> g_SetupShuttingDown{false};
+std::thread g_InstallThread;
 std::wstring g_InstalledDir;
+
+int CALLBACK BrowseCallbackProc(HWND hwnd, UINT uMsg, LPARAM /*lParam*/, LPARAM lpData) {
+    if (uMsg == BFFM_INITIALIZED && lpData != 0) {
+        SendMessageW(hwnd, BFFM_SETSELECTIONW, TRUE, lpData);
+    }
+    return 0;
+}
 
 std::wstring GetModuleDir() {
     wchar_t path[MAX_PATH];
@@ -378,15 +388,27 @@ bool RegisterUninstallEntry(const std::wstring& installDir) {
     return false;
 }
 
-bool PerformInstall(const std::wstring& dstDir, bool addPath, bool installWinFsp, bool startMenu, bool desktop, HWND hProg, HWND hStat) {
+bool PerformInstall(const std::wstring& dstDir, bool addPath, bool installWinFsp, bool startMenu, bool desktop, HWND hwndNotify) {
     auto setStatus = [&](const std::wstring& text, int pos) {
-        if (hStat) SetWindowTextW(hStat, text.c_str());
-        if (hProg) SendMessageW(hProg, PBM_SETPOS, pos, 0);
+        if (!hwndNotify || g_SetupShuttingDown.load(std::memory_order_acquire)) return;
+        auto* heapText = new std::wstring(text);
+        if (!PostMessageW(hwndNotify, WM_APP_INSTALL_PROGRESS, static_cast<WPARAM>(pos), reinterpret_cast<LPARAM>(heapText))) {
+            delete heapText;
+        }
     };
+
+    if (dstDir.empty()) {
+        setStatus(L"Installation failed: destination directory is empty.", 0);
+        return false;
+    }
 
     setStatus(L"Preparing destination directory...", 10);
     std::error_code ec;
     std::filesystem::create_directories(dstDir, ec);
+    if (ec || !std::filesystem::exists(dstDir, ec)) {
+        setStatus(L"Installation failed: unable to create destination directory.", 0);
+        return false;
+    }
 
     std::wstring srcDir = GetModuleDir();
 
@@ -423,25 +445,31 @@ bool PerformInstall(const std::wstring& dstDir, bool addPath, bool installWinFsp
         }
     }
 
-    // 2. Extract Embedded Payload
+    // 2. Extract Embedded Payload (or copy sibling binaries)
     std::vector<EmbeddedFile> embeddedFiles;
     if (ReadEmbeddedPayload(embeddedFiles) && !embeddedFiles.empty()) {
-        int idx = 0;
+        size_t idx = 0;
         for (const auto& ef : embeddedFiles) {
             if (!IsSafeRelativeArchivePath(ef.name)) {
-                idx++;
+                ++idx;
                 continue;
             }
             int pct = 25 + static_cast<int>((idx * 45) / embeddedFiles.size());
             std::wstring wName(ef.name.begin(), ef.name.end());
             setStatus(L"Extracting " + wName + L"...", pct);
             ExtractEmbeddedFile(ef, dstDir + L"\\" + wName);
-            idx++;
+            ++idx;
         }
     } else {
-        setStatus(L"Copying Titan Storage Hub...", 35);
+        setStatus(L"Copying Titan Storage Hub & CLI...", 35);
         std::wstring appSrc = srcDir + L"\\titanstoragehub.exe";
-        std::filesystem::copy_file(appSrc, dstDir + L"\\titanstoragehub.exe", std::filesystem::copy_options::overwrite_existing, ec);
+        if (std::filesystem::exists(appSrc, ec)) {
+            std::filesystem::copy_file(appSrc, dstDir + L"\\titanstoragehub.exe", std::filesystem::copy_options::overwrite_existing, ec);
+        }
+        std::wstring cliSrc = srcDir + L"\\titanhub_cli.exe";
+        if (std::filesystem::exists(cliSrc, ec)) {
+            std::filesystem::copy_file(cliSrc, dstDir + L"\\titanhub_cli.exe", std::filesystem::copy_options::overwrite_existing, ec);
+        }
 
         std::wstring heroSrc = FindHeroImage();
         if (!heroSrc.empty()) {
@@ -451,9 +479,10 @@ bool PerformInstall(const std::wstring& dstDir, bool addPath, bool installWinFsp
     }
 
     // Copy setup tool itself for uninstaller
-    wchar_t thisExe[MAX_PATH];
-    GetModuleFileNameW(nullptr, thisExe, MAX_PATH);
-    std::filesystem::copy_file(thisExe, dstDir + L"\\titanstoragehub_setup.exe", std::filesystem::copy_options::overwrite_existing, ec);
+    wchar_t thisExe[MAX_PATH]{};
+    if (GetModuleFileNameW(nullptr, thisExe, MAX_PATH) > 0) {
+        std::filesystem::copy_file(thisExe, dstDir + L"\\titanstoragehub_setup.exe", std::filesystem::copy_options::overwrite_existing, ec);
+    }
 
     if (addPath) {
         setStatus(L"Configuring System PATH...", 75);
@@ -461,6 +490,11 @@ bool PerformInstall(const std::wstring& dstDir, bool addPath, bool installWinFsp
     }
 
     std::wstring appPath = dstDir + L"\\titanstoragehub.exe";
+    if (!std::filesystem::exists(appPath, ec)) {
+        setStatus(L"Installation failed: titanstoragehub.exe could not be written to destination.", 0);
+        return false;
+    }
+
     if (startMenu) {
         setStatus(L"Creating Start Menu shortcut...", 85);
         PWSTR pszPath = nullptr;
@@ -468,7 +502,7 @@ bool PerformInstall(const std::wstring& dstDir, bool addPath, bool installWinFsp
             std::wstring folder = std::wstring(pszPath) + L"\\Titan Storage Hub";
             CoTaskMemFree(pszPath);
             std::filesystem::create_directories(folder, ec);
-            CreateShortcut(appPath, folder + L"\\Titan Storage Hub.lnk", L"Titan Storage Hub — Unified Drive Control Center");
+            CreateShortcut(appPath, folder + L"\\Titan Storage Hub.lnk", L"Titan Storage Hub — Universal Storage Control Center");
         }
     }
 
@@ -513,6 +547,7 @@ bool PerformUninstall(bool silent) {
     }
 
     std::filesystem::remove(installDir + L"\\titanstoragehub.exe", ec);
+    std::filesystem::remove(installDir + L"\\titanhub_cli.exe", ec);
     std::filesystem::remove_all(installDir + L"\\assets", ec);
     std::filesystem::remove_all(installDir + L"\\redist", ec);
 
@@ -552,7 +587,7 @@ LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam) {
             HWND hSub = CreateWindowExW(0, L"STATIC", L"Unified Storage & Drive Control Center", WS_CHILD | WS_VISIBLE, 290, 52, 500, 20, hwnd, nullptr, g_hInstance, nullptr);
             SendMessageW(hSub, WM_SETFONT, reinterpret_cast<WPARAM>(g_hFontSub), TRUE);
 
-            HWND hDesc = CreateWindowExW(0, L"STATIC", L"Manage ZFS, ReFS, NTFS, and Btrfs drives in one unified control center.", WS_CHILD | WS_VISIBLE, 290, 75, 500, 20, hwnd, nullptr, g_hInstance, nullptr);
+            HWND hDesc = CreateWindowExW(0, L"STATIC", L"Manage ZFS, Btrfs, ReFS, NTFS, ext4, XFS, F2FS, and virtual disks in one hub.", WS_CHILD | WS_VISIBLE, 290, 75, 510, 20, hwnd, nullptr, g_hInstance, nullptr);
             SendMessageW(hDesc, WM_SETFONT, reinterpret_cast<WPARAM>(g_hFontNormal), TRUE);
 
             HWND hLblDest = CreateWindowExW(0, L"STATIC", L"Installation Destination:", WS_CHILD | WS_VISIBLE, 290, 115, 200, 18, hwnd, nullptr, g_hInstance, nullptr);
@@ -657,10 +692,14 @@ LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam) {
             if (wmId == ID_BTN_CANCEL) {
                 PostQuitMessage(0);
             } else if (wmId == ID_BTN_BROWSE) {
+                wchar_t currentDest[MAX_PATH]{};
+                GetWindowTextW(g_hEditDest, currentDest, MAX_PATH);
                 BROWSEINFOW bi{};
                 bi.hwndOwner = hwnd;
                 bi.lpszTitle = L"Select Titan Storage Hub Installation Directory:";
                 bi.ulFlags = BIF_RETURNONLYFSDIRS | BIF_NEWDIALOGSTYLE;
+                bi.lpfn = BrowseCallbackProc;
+                bi.lParam = reinterpret_cast<LPARAM>(currentDest);
                 PIDLIST_ABSOLUTE pidl = SHBrowseForFolderW(&bi);
                 if (pidl) {
                     wchar_t chosenPath[MAX_PATH]{};
@@ -672,7 +711,11 @@ LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam) {
             } else if (wmId == ID_BTN_INSTALL) {
                 if (g_InstallFinished.load(std::memory_order_acquire)) {
                     std::wstring exePath = g_InstalledDir + L"\\titanstoragehub.exe";
-                    ShellExecuteW(hwnd, L"open", exePath.c_str(), nullptr, g_InstalledDir.c_str(), SW_SHOWNORMAL);
+                    HINSTANCE launched = ShellExecuteW(hwnd, L"open", exePath.c_str(), nullptr, g_InstalledDir.c_str(), SW_SHOWNORMAL);
+                    if (reinterpret_cast<INT_PTR>(launched) <= 32) {
+                        MessageBoxW(hwnd, (L"Unable to launch Titan Storage Hub at:\n" + exePath).c_str(),
+                                    L"Launch Error", MB_OK | MB_ICONERROR);
+                    }
                     PostQuitMessage(0);
                     return 0;
                 }
@@ -694,24 +737,52 @@ LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam) {
                 EnableWindow(g_hBtnBrowse, FALSE);
                 EnableWindow(g_hEditDest, FALSE);
 
-                std::thread([hwnd, dstDir, addPath, installWinFsp, startMenu, desktop]() {
-                    PerformInstall(dstDir, addPath, installWinFsp, startMenu, desktop, g_hProgress, g_hStaticStatus);
-                    g_InstallFinished.store(true, std::memory_order_release);
+                if (g_InstallThread.joinable()) {
+                    g_InstallThread.join();
+                }
+                g_InstallThread = std::thread([hwnd, dstDir, addPath, installWinFsp, startMenu, desktop]() {
+                    const bool ok = PerformInstall(dstDir, addPath, installWinFsp, startMenu, desktop, hwnd);
+                    g_InstallFinished.store(ok, std::memory_order_release);
                     g_InstallRunning.store(false, std::memory_order_release);
-                    PostMessageW(hwnd, WM_APP_INSTALL_DONE, 0, 0);
-                }).detach();
+                    if (!g_SetupShuttingDown.load(std::memory_order_acquire)) {
+                        PostMessageW(hwnd, WM_APP_INSTALL_DONE, ok ? 1 : 0, 0);
+                    }
+                });
             }
             break;
         }
 
+        case WM_APP_INSTALL_PROGRESS: {
+            std::unique_ptr<std::wstring> text(reinterpret_cast<std::wstring*>(lParam));
+            if (text && g_hStaticStatus && IsWindow(g_hStaticStatus)) {
+                SetWindowTextW(g_hStaticStatus, text->c_str());
+            }
+            if (g_hProgress && IsWindow(g_hProgress)) {
+                SendMessageW(g_hProgress, PBM_SETPOS, wParam, 0);
+            }
+            return 0;
+        }
+
         case WM_APP_INSTALL_DONE: {
-            SetWindowTextW(g_hBtnInstall, L"Launch Hub");
-            EnableWindow(g_hBtnInstall, TRUE);
-            ShowWindow(g_hBtnCancel, SW_HIDE);
+            if (wParam != 0) {
+                SetWindowTextW(g_hBtnInstall, L"Launch Hub");
+                EnableWindow(g_hBtnInstall, TRUE);
+                ShowWindow(g_hBtnCancel, SW_HIDE);
+            } else {
+                EnableWindow(g_hBtnInstall, TRUE);
+                EnableWindow(g_hBtnBrowse, TRUE);
+                EnableWindow(g_hEditDest, TRUE);
+                MessageBoxW(hwnd, L"Installation could not complete. Check destination path permissions or run Setup as Administrator.",
+                            L"Installation Failed", MB_OK | MB_ICONERROR);
+            }
             return 0;
         }
 
         case WM_DESTROY: {
+            g_SetupShuttingDown.store(true, std::memory_order_release);
+            if (g_InstallThread.joinable()) {
+                g_InstallThread.join();
+            }
             g_HeroImage.reset();
             if (g_hFontTitle) DeleteObject(g_hFontTitle);
             if (g_hFontSub) DeleteObject(g_hFontSub);

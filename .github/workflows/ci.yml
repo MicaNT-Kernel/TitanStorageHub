@@ -59,6 +59,14 @@ jobs:
         run: |
           ctest --test-dir build --output-on-failure
           .\build\titanstoragehub_tests.exe
+          .\build\titanstoragehub_tests.exe --write-golden-dir build\golden_smoke
+          .\build\titanhub_cli.exe --version
+          .\build\titanhub_cli.exe --help
+          .\build\titanhub_cli.exe status
+          .\build\titanhub_cli.exe inspect build\golden_smoke\golden.qcow2
+          .\build\titanhub_cli.exe verify build\golden_smoke\golden.qcow2
+          .\build\titanhub_cli.exe verify build\golden_smoke\golden_fixed.vhd
+          Remove-Item -Recurse -Force build\golden_smoke
 
       - name: Package Distribution (Windows)
         if: runner.os == 'Windows'
@@ -90,3 +98,54 @@ jobs:
         run: |
           ctest --test-dir build --output-on-failure
           ./build/titanstoragehub_tests
+          ./build/titanstoragehub_tests --write-golden-dir build/golden_smoke
+          ./build/titanhub_cli --version
+          ./build/titanhub_cli --help
+          ./build/titanhub_cli status --json
+          ./build/titanhub_cli inspect build/golden_smoke/golden.qcow2
+          ./build/titanhub_cli verify build/golden_smoke/golden.qcow2
+          ./build/titanhub_cli verify build/golden_smoke/golden.vhdx
+          rm -rf build/golden_smoke
+
+  asan-ubsan:
+    name: Sanitizer Audit (Ubuntu GCC - ASan + UBSan)
+    runs-on: ubuntu-latest
+    needs: clean-room-audit
+    steps:
+      - name: Checkout Repository
+        uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+
+      - name: Install GCC 13 & Ninja
+        run: |
+          sudo apt-get update && sudo apt-get install -y g++-13 ninja-build
+
+      - name: Configure CMake (ASan + UBSan)
+        run: |
+          cmake -B build -G Ninja \
+            -DCMAKE_CXX_COMPILER=g++-13 \
+            -DCMAKE_BUILD_TYPE=Debug \
+            -DCMAKE_CXX_FLAGS="-fsanitize=address,undefined -fno-omit-frame-pointer -O1 -g" \
+            -DCMAKE_EXE_LINKER_FLAGS="-fsanitize=address,undefined"
+
+      - name: Build (ASan + UBSan)
+        run: |
+          cmake --build build
+
+      - name: Execute Tests & CLI under ASan + UBSan
+        env:
+          ASAN_OPTIONS: "detect_leaks=1:halt_on_error=1:abort_on_error=1"
+          UBSAN_OPTIONS: "print_stacktrace=1:halt_on_error=1"
+        run: |
+          ctest --test-dir build --output-on-failure
+          ./build/titanstoragehub_tests
+          ./build/titanstoragehub_tests --write-golden-dir build/golden_smoke
+          ./build/titanhub_cli --version
+          ./build/titanhub_cli --help
+          ./build/titanhub_cli status --json
+          for img in golden.raw golden_fixed.vhd golden_dynamic.vhd golden.vhdx golden.vdi golden_sparse.vmdk golden.qcow2; do
+            ./build/titanhub_cli inspect "build/golden_smoke/$img" --json > /dev/null
+            ./build/titanhub_cli verify "build/golden_smoke/$img"
+          done
+          rm -rf build/golden_smoke

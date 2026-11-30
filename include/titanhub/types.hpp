@@ -119,6 +119,7 @@ struct VolumeInfo {
     uint32_t    sectorSize{4096};
     std::string mountedDriveLetter; // e.g. "C:" or "B:" or empty
     std::string activeSubvolume;    // e.g. "@home" or empty
+    uint64_t    virtualSessionId{0}; // Non-zero if backed by an active VirtualDiskSessionManager entry
     bool        isPhysical{false};
     bool        isMounted{false};
 };
@@ -139,6 +140,7 @@ struct SubvolSnapshotEntry {
     FsFormat    format{FsFormat::Unknown};
     uint64_t    id{0};
     uint64_t    parentId{0};
+    std::string driveLetter;
     std::string name;
     bool        isSnapshot{false};
     uint64_t    generation{1};
@@ -146,11 +148,14 @@ struct SubvolSnapshotEntry {
 
 struct ServiceTelemetry {
     std::string name;
-    std::string serviceId; // "TitanZFS", "TitanReFS", "TitanNTFS", "TitanBtrfs", "TitanExt"
+    std::string serviceId; // "TitanZFS", "TitanReFS", "TitanNTFS", "TitanBtrfs", "TitanExt", "TitanXFS", "TitanF2FS"
     std::string pipeName;
+    uint64_t    magic{0};
+    uint32_t    protocolVersion{1};
     bool        isInstalled{false};
     bool        isRunning{false};
     uint32_t    mountCount{0};
+    std::string statusDetail;
 };
 
 } // namespace titanhub

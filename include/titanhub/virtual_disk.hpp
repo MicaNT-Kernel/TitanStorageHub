@@ -5,8 +5,10 @@
 #include "titanhub/vhd_types.hpp"
 #include "titanhub/vm_disk_types.hpp"
 
+#include <array>
 #include <charconv>
 #include <cctype>
+#include <cstdio>
 #include <limits>
 #include <string>
 #include <string_view>
@@ -51,16 +53,101 @@ inline const char* VirtualDiskFormatToString(VirtualDiskFormat fmt) noexcept {
 }
 
 struct VirtualPartition {
-    uint32_t    index{0};
-    uint64_t    startSector{0};
-    uint64_t    sectorCount{0};
-    uint64_t    startOffsetBytes{0};
-    uint64_t    lengthBytes{0};
-    uint8_t     mbrType{0};
-    bool        isGpt{false};
-    FsFormat    detectedFs{FsFormat::Unknown};
-    std::string fsLabel;
+    uint32_t                index{0};
+    uint64_t                startSector{0};
+    uint64_t                sectorCount{0};
+    uint64_t                startOffsetBytes{0};
+    uint64_t                lengthBytes{0};
+    uint8_t                 mbrType{0};
+    bool                    isGpt{false};
+    std::array<uint8_t, 16> typeGuid{};
+    std::array<uint8_t, 16> uniqueGuid{};
+    std::string             partName;
+    FsFormat                detectedFs{FsFormat::Unknown};
+    std::string             fsLabel;
 };
+
+struct PartitionTableInfo {
+    bool                          hasMbrSignature{false};
+    bool                          hasProtectiveMbr{false};
+    bool                          isGpt{false};
+    bool                          gptHeaderValid{false};
+    uint32_t                      gptRevision{0};
+    uint32_t                      gptHeaderSize{0};
+    uint32_t                      gptHeaderCrc32Stored{0};
+    uint32_t                      gptHeaderCrc32Computed{0};
+    bool                          gptHeaderCrc32Valid{false};
+    uint64_t                      gptCurrentLba{0};
+    uint64_t                      gptBackupLba{0};
+    uint64_t                      gptFirstUsableLba{0};
+    uint64_t                      gptLastUsableLba{0};
+    std::array<uint8_t, 16>       gptDiskGuid{};
+    uint64_t                      gptPartitionEntryLba{0};
+    uint32_t                      gptNumEntries{0};
+    uint32_t                      gptEntrySize{0};
+    uint32_t                      gptEntriesCrc32Stored{0};
+    uint32_t                      gptEntriesCrc32Computed{0};
+    bool                          gptEntriesCrc32Valid{false};
+    bool                          gptBackupHeaderPresent{false};
+    bool                          gptBackupHeaderCrc32Valid{false};
+    std::vector<VirtualPartition> partitions;
+};
+
+struct DiskIntegrityReport {
+    bool                     containerHeaderValid{false};
+    bool                     containerChecksumChecked{false};
+    bool                     containerChecksumValid{true};
+    bool                     boundaryReadsValid{false};
+    bool                     eofRecoveryValid{false};
+    bool                     partitionTableChecked{false};
+    bool                     gptCrcValid{true};
+    bool                     partitionBoundsValid{true};
+    bool                     overallValid{false};
+    std::string              containerNote;
+    std::vector<std::string> errors;
+    std::vector<std::string> warnings;
+    PartitionTableInfo       partitionTable;
+};
+
+inline uint32_t ComputeCrc32(const uint8_t* data, size_t len) noexcept {
+    uint32_t crc = 0xFFFFFFFFU;
+    for (size_t i = 0; i < len; ++i) {
+        crc ^= static_cast<uint32_t>(data[i]);
+        for (int b = 0; b < 8; ++b) {
+            const uint32_t mask = 0U - (crc & 1U);
+            crc = (crc >> 1U) ^ (0xEDB88320U & mask);
+        }
+    }
+    return ~crc;
+}
+
+inline uint32_t ComputeVhdChecksum(const uint8_t* data, size_t len, size_t checksumOffset) noexcept {
+    uint32_t sum = 0;
+    for (size_t i = 0; i < len; ++i) {
+        if (i >= checksumOffset && i < checksumOffset + 4) {
+            continue;
+        }
+        sum += static_cast<uint32_t>(data[i]);
+    }
+    return ~sum;
+}
+
+inline std::string FormatGuid(const std::array<uint8_t, 16>& g) {
+    uint32_t d1 = 0;
+    uint16_t d2 = 0, d3 = 0;
+    std::memcpy(&d1, g.data() + 0, 4);
+    std::memcpy(&d2, g.data() + 4, 2);
+    std::memcpy(&d3, g.data() + 6, 2);
+    char buf[40]{};
+    std::snprintf(buf, sizeof(buf),
+                  "%08X-%04X-%04X-%02X%02X-%02X%02X%02X%02X%02X%02X",
+                  d1, static_cast<unsigned>(d2), static_cast<unsigned>(d3),
+                  static_cast<unsigned>(g[8]), static_cast<unsigned>(g[9]),
+                  static_cast<unsigned>(g[10]), static_cast<unsigned>(g[11]),
+                  static_cast<unsigned>(g[12]), static_cast<unsigned>(g[13]),
+                  static_cast<unsigned>(g[14]), static_cast<unsigned>(g[15]));
+    return std::string(buf);
+}
 
 namespace detail {
 
@@ -108,6 +195,13 @@ public:
     virtual void Close() noexcept = 0;
     virtual bool ReadBytes(uint64_t byteOffset, size_t length, void* outBuffer) = 0;
 
+    virtual bool VerifyContainerHeader(std::string& outNote, bool& outChecksumChecked, bool& outChecksumValid) const {
+        outChecksumChecked = false;
+        outChecksumValid = true;
+        outNote = std::string(VirtualDiskFormatToString(GetFormat())) + " header validated";
+        return GetVirtualSize() > 0 && GetSectorSize() >= 512 && detail::IsPowerOfTwo(GetSectorSize());
+    }
+
     bool ReadSectors(uint64_t startSector, uint32_t count, void* outBuffer) {
         const uint32_t sectorSize = GetSectorSize();
         if (sectorSize == 0) return false;
@@ -118,59 +212,96 @@ public:
         return ReadBytes(offset, static_cast<size_t>(length64), outBuffer);
     }
 
-    std::vector<VirtualPartition> DiscoverPartitions() {
-        std::vector<VirtualPartition> partitions;
+    PartitionTableInfo InspectPartitionTable() {
+        PartitionTableInfo info{};
         const uint32_t sectorSize = GetSectorSize();
         if (sectorSize < 512 || sectorSize > 65536) {
-            return partitions;
+            return info;
         }
 
         std::vector<uint8_t> sector0(sectorSize, 0);
         if (!ReadBytes(0, sector0.size(), sector0.data())) {
-            return partitions;
+            return info;
         }
 
         // Validate MBR Signature: 0x55, 0xAA at 510
         if (sector0[510] != 0x55 || sector0[511] != 0xAA) {
-            return partitions;
+            return info;
         }
+        info.hasMbrSignature = true;
 
         // Check if Protective MBR for GPT
-        bool isGptDisk = false;
         for (int i = 0; i < 4; ++i) {
             const size_t entryOffset = 446 + (static_cast<size_t>(i) * 16);
             const uint8_t sysId = sector0[entryOffset + 4];
             if (sysId == 0xEE) {
-                isGptDisk = true;
+                info.hasProtectiveMbr = true;
                 break;
             }
         }
 
-        if (isGptDisk) {
-            // Read GPT Header at LBA 1
+        if (info.hasProtectiveMbr) {
+            // Read Primary GPT Header at LBA 1
             std::vector<uint8_t> gptHeader(sectorSize, 0);
             if (gptHeader.size() >= 92 &&
                 ReadBytes(sectorSize, sectorSize, gptHeader.data()) &&
                 std::memcmp(gptHeader.data(), "EFI PART", 8) == 0) {
 
-                uint64_t partitionEntryLba = 0;
-                uint32_t numPartitionEntries = 0;
-                uint32_t sizeofPartitionEntry = 0;
-                std::memcpy(&partitionEntryLba, gptHeader.data() + 72, sizeof(partitionEntryLba));
-                std::memcpy(&numPartitionEntries, gptHeader.data() + 80, sizeof(numPartitionEntries));
-                std::memcpy(&sizeofPartitionEntry, gptHeader.data() + 84, sizeof(sizeofPartitionEntry));
+                info.isGpt = true;
+                info.gptHeaderValid = true;
+                std::memcpy(&info.gptRevision, gptHeader.data() + 8, sizeof(info.gptRevision));
+                std::memcpy(&info.gptHeaderSize, gptHeader.data() + 12, sizeof(info.gptHeaderSize));
+                std::memcpy(&info.gptHeaderCrc32Stored, gptHeader.data() + 16, sizeof(info.gptHeaderCrc32Stored));
+                std::memcpy(&info.gptCurrentLba, gptHeader.data() + 24, sizeof(info.gptCurrentLba));
+                std::memcpy(&info.gptBackupLba, gptHeader.data() + 32, sizeof(info.gptBackupLba));
+                std::memcpy(&info.gptFirstUsableLba, gptHeader.data() + 40, sizeof(info.gptFirstUsableLba));
+                std::memcpy(&info.gptLastUsableLba, gptHeader.data() + 48, sizeof(info.gptLastUsableLba));
+                std::memcpy(info.gptDiskGuid.data(), gptHeader.data() + 56, 16);
+                std::memcpy(&info.gptPartitionEntryLba, gptHeader.data() + 72, sizeof(info.gptPartitionEntryLba));
+                std::memcpy(&info.gptNumEntries, gptHeader.data() + 80, sizeof(info.gptNumEntries));
+                std::memcpy(&info.gptEntrySize, gptHeader.data() + 84, sizeof(info.gptEntrySize));
+                std::memcpy(&info.gptEntriesCrc32Stored, gptHeader.data() + 88, sizeof(info.gptEntriesCrc32Stored));
 
-                if (sizeofPartitionEntry >= 128 && sizeofPartitionEntry <= 4096 &&
-                    numPartitionEntries > 0 && numPartitionEntries <= 1024 &&
-                    partitionEntryLba <= (std::numeric_limits<uint64_t>::max() / sectorSize)) {
+                if (info.gptHeaderSize >= 92 && info.gptHeaderSize <= sectorSize) {
+                    std::vector<uint8_t> hdrCopy(gptHeader.begin(), gptHeader.begin() + info.gptHeaderSize);
+                    std::memset(hdrCopy.data() + 16, 0, 4); // Zero CRC32 field before computing
+                    info.gptHeaderCrc32Computed = ComputeCrc32(hdrCopy.data(), hdrCopy.size());
+                    info.gptHeaderCrc32Valid = (info.gptHeaderCrc32Computed == info.gptHeaderCrc32Stored);
+                }
 
-                    const uint64_t tableSize64 = static_cast<uint64_t>(numPartitionEntries) *
-                                                 static_cast<uint64_t>(sizeofPartitionEntry);
+                // Check Backup GPT header if backupLba lies inside virtual disk
+                const uint64_t totalSectors = GetVirtualSize() / sectorSize;
+                if (info.gptBackupLba > 1 && info.gptBackupLba < totalSectors) {
+                    std::vector<uint8_t> backupHdr(sectorSize, 0);
+                    if (ReadBytes(info.gptBackupLba * sectorSize, sectorSize, backupHdr.data()) &&
+                        std::memcmp(backupHdr.data(), "EFI PART", 8) == 0) {
+                        info.gptBackupHeaderPresent = true;
+                        uint32_t bakHdrSize = 0;
+                        uint32_t bakStoredCrc = 0;
+                        std::memcpy(&bakHdrSize, backupHdr.data() + 12, sizeof(bakHdrSize));
+                        std::memcpy(&bakStoredCrc, backupHdr.data() + 16, sizeof(bakStoredCrc));
+                        if (bakHdrSize >= 92 && bakHdrSize <= sectorSize) {
+                            std::vector<uint8_t> bakCopy(backupHdr.begin(), backupHdr.begin() + bakHdrSize);
+                            std::memset(bakCopy.data() + 16, 0, 4);
+                            info.gptBackupHeaderCrc32Valid = (ComputeCrc32(bakCopy.data(), bakCopy.size()) == bakStoredCrc);
+                        }
+                    }
+                }
+
+                if (info.gptEntrySize >= 128 && info.gptEntrySize <= 4096 &&
+                    info.gptNumEntries > 0 && info.gptNumEntries <= 1024 &&
+                    info.gptPartitionEntryLba <= (std::numeric_limits<uint64_t>::max() / sectorSize)) {
+
+                    const uint64_t tableSize64 = static_cast<uint64_t>(info.gptNumEntries) *
+                                                 static_cast<uint64_t>(info.gptEntrySize);
                     std::vector<uint8_t> entryTable(static_cast<size_t>(tableSize64), 0);
-                    if (ReadBytes(partitionEntryLba * sectorSize, entryTable.size(), entryTable.data())) {
+                    if (ReadBytes(info.gptPartitionEntryLba * sectorSize, entryTable.size(), entryTable.data())) {
+                        info.gptEntriesCrc32Computed = ComputeCrc32(entryTable.data(), entryTable.size());
+                        info.gptEntriesCrc32Valid = (info.gptEntriesCrc32Computed == info.gptEntriesCrc32Stored);
+
                         uint32_t partIdx = 1;
-                        for (uint32_t p = 0; p < numPartitionEntries; ++p) {
-                            const size_t entryByteOff = static_cast<size_t>(p) * static_cast<size_t>(sizeofPartitionEntry);
+                        for (uint32_t p = 0; p < info.gptNumEntries; ++p) {
+                            const size_t entryByteOff = static_cast<size_t>(p) * static_cast<size_t>(info.gptEntrySize);
                             const uint8_t* pEntry = entryTable.data() + entryByteOff;
 
                             // Empty Partition Type GUID is all zeros
@@ -201,17 +332,32 @@ public:
                             vp.startOffsetBytes = firstLba * sectorSize;
                             vp.lengthBytes = sectorCount * sectorSize;
                             vp.isGpt = true;
+                            std::memcpy(vp.typeGuid.data(), pEntry + 0, 16);
+                            std::memcpy(vp.uniqueGuid.data(), pEntry + 16, 16);
+
+                            // Extract UTF-16LE GPT partition name (bytes 56..127, 36 code units)
+                            for (size_t u = 0; u < 36; ++u) {
+                                uint16_t ch = 0;
+                                std::memcpy(&ch, pEntry + 56 + u * 2, sizeof(ch));
+                                if (ch == 0) break;
+                                if (ch >= 0x20 && ch <= 0x7E) {
+                                    vp.partName.push_back(static_cast<char>(ch));
+                                }
+                            }
+                            while (!vp.partName.empty() && vp.partName.back() == ' ') {
+                                vp.partName.pop_back();
+                            }
 
                             ProbePartitionFilesystem(vp);
-                            partitions.push_back(std::move(vp));
+                            info.partitions.push_back(std::move(vp));
                         }
                     }
                 }
             }
         }
 
-        // If not GPT or GPT had no partitions, parse MBR table
-        if (partitions.empty()) {
+        // If not GPT or GPT had no partitions, parse legacy MBR table
+        if (info.partitions.empty() && !info.isGpt) {
             uint32_t partIdx = 1;
             for (int i = 0; i < 4; ++i) {
                 const size_t entryOffset = 446 + (static_cast<size_t>(i) * 16);
@@ -234,11 +380,132 @@ public:
                 vp.isGpt = false;
 
                 ProbePartitionFilesystem(vp);
-                partitions.push_back(std::move(vp));
+                info.partitions.push_back(std::move(vp));
             }
         }
 
-        return partitions;
+        return info;
+    }
+
+    std::vector<VirtualPartition> DiscoverPartitions() {
+        return InspectPartitionTable().partitions;
+    }
+
+    bool VerifyIntegrity(DiskIntegrityReport& outReport) {
+        outReport = DiskIntegrityReport{};
+        const uint64_t virtualSize = GetVirtualSize();
+        const uint32_t sectorSize = GetSectorSize();
+
+        // 1. Validate container header & container-specific checksums
+        outReport.containerHeaderValid = VerifyContainerHeader(
+            outReport.containerNote,
+            outReport.containerChecksumChecked,
+            outReport.containerChecksumValid
+        );
+        if (!outReport.containerHeaderValid) {
+            outReport.errors.push_back("Container header geometry validation failed: " + outReport.containerNote);
+        }
+        if (outReport.containerChecksumChecked && !outReport.containerChecksumValid) {
+            outReport.errors.push_back("Container header checksum mismatch: " + outReport.containerNote);
+        }
+        if (virtualSize < sectorSize || sectorSize < 512 || sectorSize > 65536 || !detail::IsPowerOfTwo(sectorSize)) {
+            outReport.errors.push_back("Invalid virtual disk geometry (virtualSize=" +
+                                       std::to_string(virtualSize) + ", sectorSize=" + std::to_string(sectorSize) + ")");
+            outReport.overallValid = false;
+            return false;
+        }
+
+        // 2. Boundary sector readability + EOF recovery verification
+        const uint64_t totalSectors = virtualSize / sectorSize;
+        std::vector<uint8_t> sec0(sectorSize, 0xAA);
+        std::vector<uint8_t> secMid(sectorSize, 0xAA);
+        std::vector<uint8_t> secLast(sectorSize, 0xAA);
+        const bool okFirst = ReadBytes(0, sectorSize, sec0.data());
+        const bool okMid = ReadBytes((totalSectors / 2ULL) * sectorSize, sectorSize, secMid.data());
+        const bool okLast = ReadBytes((totalSectors - 1ULL) * sectorSize, sectorSize, secLast.data());
+        outReport.boundaryReadsValid = (okFirst && okMid && okLast);
+        if (!outReport.boundaryReadsValid) {
+            outReport.errors.push_back("Boundary sector reads (first/middle/last) failed");
+        }
+
+        // Clipped past-EOF read must zero-fill overrun bytes and recover cleanly on subsequent read
+        const size_t tailValid = static_cast<size_t>(std::min<uint64_t>(16ULL, virtualSize));
+        std::vector<uint8_t> clipBuf(sectorSize, 0xCC);
+        std::vector<uint8_t> sec0After(sectorSize, 0x55);
+        const bool okClip = ReadBytes(virtualSize - tailValid, clipBuf.size(), clipBuf.data());
+        bool tailZeroed = okClip;
+        for (size_t i = tailValid; i < clipBuf.size(); ++i) {
+            if (clipBuf[i] != 0) { tailZeroed = false; break; }
+        }
+        const bool okRecover = ReadBytes(0, sectorSize, sec0After.data()) && (sec0After == sec0);
+        outReport.eofRecoveryValid = (okClip && tailZeroed && okRecover);
+        if (!outReport.eofRecoveryValid) {
+            outReport.errors.push_back("EOF boundary clip or post-EOF stream recovery failed");
+        }
+
+        // 3. Partition table & GPT CRC32 verification
+        outReport.partitionTable = InspectPartitionTable();
+        outReport.partitionTableChecked = true;
+        const auto& pt = outReport.partitionTable;
+
+        if (pt.hasProtectiveMbr && !pt.gptHeaderValid) {
+            outReport.gptCrcValid = false;
+            outReport.errors.push_back("Protective MBR (0xEE) present, but Primary GPT header at LBA 1 is missing or corrupted");
+        } else if (pt.gptHeaderValid) {
+            if (pt.gptHeaderSize < 92 || pt.gptHeaderSize > sectorSize) {
+                outReport.gptCrcValid = false;
+                outReport.errors.push_back("Invalid GPT headerSize (" + std::to_string(pt.gptHeaderSize) + ")");
+            } else {
+                if (!pt.gptHeaderCrc32Valid) {
+                    outReport.gptCrcValid = false;
+                    char buf[128]{};
+                    std::snprintf(buf, sizeof(buf),
+                                  "GPT Header CRC32 mismatch (stored=0x%08X, computed=0x%08X)",
+                                  pt.gptHeaderCrc32Stored, pt.gptHeaderCrc32Computed);
+                    outReport.errors.push_back(buf);
+                }
+                if (!pt.gptEntriesCrc32Valid) {
+                    outReport.gptCrcValid = false;
+                    char buf[128]{};
+                    std::snprintf(buf, sizeof(buf),
+                                  "GPT Partition Entry Array CRC32 mismatch (stored=0x%08X, computed=0x%08X)",
+                                  pt.gptEntriesCrc32Stored, pt.gptEntriesCrc32Computed);
+                    outReport.errors.push_back(buf);
+                }
+                if (pt.gptCurrentLba != 1) {
+                    outReport.warnings.push_back("Primary GPT currentLba is " + std::to_string(pt.gptCurrentLba) + " (expected 1)");
+                }
+                if (pt.gptBackupHeaderPresent && !pt.gptBackupHeaderCrc32Valid) {
+                    outReport.warnings.push_back("Backup GPT header present but CRC32 mismatch");
+                }
+            }
+        }
+
+        // 4. Verify every partition's bounds and boundary sector readability
+        std::vector<uint8_t> partProbe(sectorSize, 0);
+        for (const auto& p : pt.partitions) {
+            if (p.startOffsetBytes > virtualSize || p.lengthBytes > virtualSize - p.startOffsetBytes) {
+                outReport.partitionBoundsValid = false;
+                outReport.errors.push_back("Partition " + std::to_string(p.index) + " exceeds virtual disk capacity");
+                continue;
+            }
+            const bool okPartFirst = ReadBytes(p.startOffsetBytes, sectorSize, partProbe.data());
+            const uint64_t partLastOff = p.startOffsetBytes + p.lengthBytes - sectorSize;
+            const bool okPartLast = ReadBytes(partLastOff, sectorSize, partProbe.data());
+            if (!okPartFirst || !okPartLast) {
+                outReport.partitionBoundsValid = false;
+                outReport.errors.push_back("Partition " + std::to_string(p.index) + " boundary sector read failed");
+            }
+        }
+
+        outReport.overallValid = outReport.containerHeaderValid &&
+                                 outReport.containerChecksumValid &&
+                                 outReport.boundaryReadsValid &&
+                                 outReport.eofRecoveryValid &&
+                                 outReport.gptCrcValid &&
+                                 outReport.partitionBoundsValid &&
+                                 outReport.errors.empty();
+        return outReport.overallValid;
     }
 
 private:
@@ -482,6 +749,20 @@ public:
         return true;
     }
 
+    bool VerifyContainerHeader(std::string& outNote, bool& outChecksumChecked, bool& outChecksumValid) const override {
+        outChecksumChecked = m_FooterChecksumPresent || m_DynChecksumPresent;
+        outChecksumValid = (!m_FooterChecksumPresent || m_FooterChecksumValid) &&
+                           (!m_DynChecksumPresent || m_DynChecksumValid);
+        if (!outChecksumValid) {
+            outNote = "VHD header/footer one's-complement checksum mismatch";
+            return false;
+        }
+        outNote = m_FooterChecksumPresent
+            ? "VHD header/footer checksum verified"
+            : "VHD structure valid (footer checksum unset)";
+        return m_VirtualSize > 0;
+    }
+
 private:
     explicit VhdDisk(std::filesystem::path path) : m_Path(std::move(path)) {}
 
@@ -513,6 +794,15 @@ private:
                 if (outError) *outError = "Invalid VHD cookie signature ('conectix' expected)";
                 return false;
             }
+        }
+
+        const uint32_t storedFooterChecksum = SwapBe32(footer.checksum);
+        if (storedFooterChecksum != 0) {
+            m_FooterChecksumPresent = true;
+            const uint32_t computedFooterChecksum = ComputeVhdChecksum(
+                reinterpret_cast<const uint8_t*>(&footer), sizeof(footer), offsetof(VhdFooter, checksum)
+            );
+            m_FooterChecksumValid = (computedFooterChecksum == storedFooterChecksum);
         }
 
         const uint32_t diskType = SwapBe32(footer.diskType);
@@ -547,6 +837,15 @@ private:
             if (std::memcmp(dyn.cookie, VHD_COOKIE_DYNAMIC, 8) != 0) {
                 if (outError) *outError = "Invalid VHD dynamic cookie signature ('cxsparse' expected)";
                 return false;
+            }
+
+            const uint32_t storedDynChecksum = SwapBe32(dyn.checksum);
+            if (storedDynChecksum != 0) {
+                m_DynChecksumPresent = true;
+                const uint32_t computedDynChecksum = ComputeVhdChecksum(
+                    reinterpret_cast<const uint8_t*>(&dyn), sizeof(dyn), offsetof(VhdDynamicHeader, checksum)
+                );
+                m_DynChecksumValid = (computedDynChecksum == storedDynChecksum);
             }
 
             m_BlockSize = SwapBe32(dyn.blockSize);
@@ -598,6 +897,10 @@ private:
     uint64_t              m_VirtualSize{0};
     uint32_t              m_BlockSize{2097152};
     uint32_t              m_BitmapSizeSectors{1};
+    bool                  m_FooterChecksumPresent{false};
+    bool                  m_FooterChecksumValid{true};
+    bool                  m_DynChecksumPresent{false};
+    bool                  m_DynChecksumValid{true};
     std::vector<uint32_t> m_Bat;
     std::vector<uint8_t>  m_CachedBitmap;
     uint64_t              m_CachedBitmapBlockIdx{std::numeric_limits<uint64_t>::max()};

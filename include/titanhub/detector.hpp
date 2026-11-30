@@ -102,7 +102,25 @@ public:
             uint32_t f2fsMagic = 0;
             std::memcpy(&f2fsMagic, buffer.data() + 0x400, sizeof(f2fsMagic));
             if (f2fsMagic == 0xF2F52010U) {
-                if (outLabel) *outLabel = "F2FS_VOLUME";
+                if (outLabel) {
+                    // F2FS volume_name is UTF-16LE at superblock+0x7C (0x47C), up to 512 bytes (256 code units)
+                    if (bytesRead >= 0x47C + 2) {
+                        const size_t maxUnits = std::min<size_t>(256, (bytesRead - 0x47C) / 2);
+                        std::string extracted;
+                        extracted.reserve(32);
+                        for (size_t u = 0; u < maxUnits; ++u) {
+                            uint16_t ch = 0;
+                            std::memcpy(&ch, buffer.data() + 0x47C + u * 2, sizeof(ch));
+                            if (ch == 0) break;
+                            if (ch >= 0x20 && ch <= 0x7E) {
+                                extracted.push_back(static_cast<char>(ch));
+                            }
+                        }
+                        while (!extracted.empty() && extracted.back() == ' ') extracted.pop_back();
+                        *outLabel = extracted;
+                    }
+                    if (outLabel->empty()) *outLabel = "F2FS_VOLUME";
+                }
                 return FsFormat::F2FS;
             }
         }
