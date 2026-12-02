@@ -212,6 +212,7 @@ int CmdInspect(const std::filesystem::path& imagePath, bool asJson) {
                       << "\"backupLba\":" << pt.gptBackupLba << ","
                       << "\"firstUsableLba\":" << pt.gptFirstUsableLba << ","
                       << "\"lastUsableLba\":" << pt.gptLastUsableLba << ","
+                      << "\"usedBackupFallback\":" << (pt.gptUsedBackupFallback ? "true" : "false") << ","
                       << "\"headerCrc32Valid\":" << (pt.gptHeaderCrc32Valid ? "true" : "false") << ","
                       << "\"entriesCrc32Valid\":" << (pt.gptEntriesCrc32Valid ? "true" : "false")
                       << "},";
@@ -258,6 +259,10 @@ int CmdInspect(const std::filesystem::path& imagePath, bool asJson) {
 
     if (pt.isGpt) {
         std::cout << "GPT Disk GUID   : " << titanhub::vhd::FormatGuid(pt.gptDiskGuid) << "\n";
+        if (pt.gptUsedBackupFallback) {
+            std::cout << "GPT Source      : BACKUP FAILOVER (Primary LBA 1 corrupted; recovered from LBA "
+                      << pt.gptCurrentLba << ")\n";
+        }
         std::cout << "GPT Usable LBAs : " << pt.gptFirstUsableLba << " .. " << pt.gptLastUsableLba
                   << " (Current LBA=" << pt.gptCurrentLba << ", Backup LBA=" << pt.gptBackupLba << ")\n";
         std::cout << "GPT Header CRC32: " << Hex32(pt.gptHeaderCrc32Stored)

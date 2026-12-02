@@ -8,6 +8,7 @@
 #include <array>
 #include <charconv>
 #include <cctype>
+#include <cstddef>
 #include <cstdio>
 #include <limits>
 #include <string>
@@ -65,6 +66,10 @@ struct VirtualPartition {
     std::string             partName;
     FsFormat                detectedFs{FsFormat::Unknown};
     std::string             fsLabel;
+    std::string             fsVersionDetail;
+    bool                    fsChecksumChecked{false};
+    bool                    fsChecksumValid{true};
+    bool                    fsSuperblockCorrupt{false};
 };
 
 struct PartitionTableInfo {
@@ -72,6 +77,11 @@ struct PartitionTableInfo {
     bool                          hasProtectiveMbr{false};
     bool                          isGpt{false};
     bool                          gptHeaderValid{false};
+    bool                          gptPrimaryHeaderPresent{false};
+    bool                          gptPrimaryHeaderValid{false};
+    bool                          gptPrimaryHeaderCrc32Valid{false};
+    bool                          gptPrimaryEntriesCrc32Valid{false};
+    bool                          gptUsedBackupFallback{false};
     uint32_t                      gptRevision{0};
     uint32_t                      gptHeaderSize{0};
     uint32_t                      gptHeaderCrc32Stored{0};
@@ -90,6 +100,7 @@ struct PartitionTableInfo {
     bool                          gptEntriesCrc32Valid{false};
     bool                          gptBackupHeaderPresent{false};
     bool                          gptBackupHeaderCrc32Valid{false};
+    bool                          gptBackupEntriesCrc32Valid{false};
     std::vector<VirtualPartition> partitions;
 };
 
@@ -152,10 +163,44 @@ inline std::string FormatGuid(const std::array<uint8_t, 16>& g) {
 namespace detail {
 
 inline bool IsPowerOfTwo(uint64_t v) noexcept {
-    return v != 0 && (v & (v - 1)) == 0;
+    return v != 0 && (v & (v - 1ULL)) == 0;
 }
 
-inline bool QueryFileSize(std::ifstream& file, uint64_t& outSize) {
+inline bool FitsStreamOff(uint64_t off) noexcept {
+    return off <= static_cast<uint64_t>(std::numeric_limits<std::streamoff>::max());
+}
+
+inline bool FitsStreamSize(uint64_t len) noexcept {
+    return len <= static_cast<uint64_t>(std::numeric_limits<std::streamsize>::max());
+}
+
+inline bool SafeAdd(uint64_t a, uint64_t b, uint64_t& out) noexcept {
+    if (a > (std::numeric_limits<uint64_t>::max() - b)) {
+        return false;
+    }
+    out = a + b;
+    return true;
+}
+
+inline bool SafeMul(uint64_t a, uint64_t b, uint64_t& out) noexcept {
+    if (a != 0 && b > (std::numeric_limits<uint64_t>::max() / a)) {
+        return false;
+    }
+    out = a * b;
+    return true;
+}
+
+inline bool AlignUp(uint64_t value, uint64_t alignment, uint64_t& out) noexcept {
+    if (alignment == 0) return false;
+    const uint64_t rem = value % alignment;
+    if (rem == 0) {
+        out = value;
+        return true;
+    }
+    return SafeAdd(value, alignment - rem, out);
+}
+
+inline bool QueryFileSize(std::istream& file, uint64_t& outSize) {
     file.clear();
     file.seekg(0, std::ios::end);
     const std::streampos endPos = file.tellg();
@@ -164,6 +209,42 @@ inline bool QueryFileSize(std::ifstream& file, uint64_t& outSize) {
     }
     outSize = static_cast<uint64_t>(endPos);
     return true;
+}
+
+inline bool WriteZeroRegion(std::fstream& file, uint64_t offset, uint64_t length) {
+    if (length == 0) return true;
+    uint64_t endOff = 0;
+    if (!SafeAdd(offset, length, endOff) || !FitsStreamOff(endOff)) {
+        return false;
+    }
+
+    constexpr size_t kChunkSize = 65536U;
+    std::array<char, kChunkSize> zeros{};
+    file.clear();
+    file.seekp(static_cast<std::streamoff>(offset), std::ios::beg);
+    if (!file) return false;
+
+    uint64_t remaining = length;
+    while (remaining > 0) {
+        const size_t step = static_cast<size_t>(std::min<uint64_t>(remaining, kChunkSize));
+        file.write(zeros.data(), static_cast<std::streamsize>(step));
+        if (!file) return false;
+        remaining -= step;
+    }
+    return true;
+}
+
+inline bool WriteExactAt(std::fstream& file, uint64_t offset, const void* data, size_t length) {
+    if (length == 0) return true;
+    uint64_t endOff = 0;
+    if (!SafeAdd(offset, length, endOff) || !FitsStreamOff(endOff) || !FitsStreamSize(length)) {
+        return false;
+    }
+    file.clear();
+    file.seekp(static_cast<std::streamoff>(offset), std::ios::beg);
+    if (!file) return false;
+    file.write(static_cast<const char*>(data), static_cast<std::streamsize>(length));
+    return static_cast<bool>(file);
 }
 
 inline bool IsSafeRelativeExtentPath(std::string_view rel) {
@@ -191,9 +272,17 @@ public:
     virtual uint64_t GetVirtualSize() const noexcept = 0;
     virtual uint32_t GetSectorSize() const noexcept = 0;
     virtual const std::filesystem::path& GetPath() const noexcept = 0;
+    virtual bool IsReadWrite() const noexcept { return false; }
 
     virtual void Close() noexcept = 0;
     virtual bool ReadBytes(uint64_t byteOffset, size_t length, void* outBuffer) = 0;
+    virtual bool WriteBytes(uint64_t byteOffset, size_t length, const void* inBuffer) {
+        (void)byteOffset;
+        (void)length;
+        (void)inBuffer;
+        return false;
+    }
+    virtual bool Flush() { return true; }
 
     virtual bool VerifyContainerHeader(std::string& outNote, bool& outChecksumChecked, bool& outChecksumValid) const {
         outChecksumChecked = false;
@@ -212,10 +301,25 @@ public:
         return ReadBytes(offset, static_cast<size_t>(length64), outBuffer);
     }
 
+    bool WriteSectors(uint64_t startSector, uint32_t count, const void* inBuffer) {
+        const uint32_t sectorSize = GetSectorSize();
+        if (sectorSize == 0) return false;
+        if (startSector > (std::numeric_limits<uint64_t>::max() / sectorSize)) return false;
+        const uint64_t length64 = static_cast<uint64_t>(count) * sectorSize;
+        if (length64 > std::numeric_limits<size_t>::max()) return false;
+        const uint64_t offset = startSector * sectorSize;
+        return WriteBytes(offset, static_cast<size_t>(length64), inBuffer);
+    }
+
     PartitionTableInfo InspectPartitionTable() {
         PartitionTableInfo info{};
         const uint32_t sectorSize = GetSectorSize();
-        if (sectorSize < 512 || sectorSize > 65536) {
+        const uint64_t virtualSize = GetVirtualSize();
+        if (sectorSize < 512 || sectorSize > 65536 || !detail::IsPowerOfTwo(sectorSize)) {
+            return info;
+        }
+        const uint64_t totalSectors = virtualSize / sectorSize;
+        if (totalSectors == 0) {
             return info;
         }
 
@@ -241,123 +345,231 @@ public:
         }
 
         if (info.hasProtectiveMbr) {
-            // Read Primary GPT Header at LBA 1
-            std::vector<uint8_t> gptHeader(sectorSize, 0);
-            if (gptHeader.size() >= 92 &&
-                ReadBytes(sectorSize, sectorSize, gptHeader.data()) &&
-                std::memcmp(gptHeader.data(), "EFI PART", 8) == 0) {
+            struct GptCandidate {
+                bool                    signatureValid{false};
+                uint32_t                revision{0};
+                uint32_t                headerSize{0};
+                uint32_t                headerCrc32Stored{0};
+                uint32_t                headerCrc32Computed{0};
+                bool                    headerCrc32Valid{false};
+                uint64_t                currentLba{0};
+                uint64_t                backupLba{0};
+                uint64_t                firstUsableLba{0};
+                uint64_t                lastUsableLba{0};
+                std::array<uint8_t, 16> diskGuid{};
+                uint64_t                partitionEntryLba{0};
+                uint32_t                numEntries{0};
+                uint32_t                entrySize{0};
+                uint32_t                entriesCrc32Stored{0};
+                uint32_t                entriesCrc32Computed{0};
+                bool                    entryTableRead{false};
+                bool                    entriesCrc32Valid{false};
+                bool                    usableRangeValid{false};
+                std::vector<uint8_t>    entryTable;
+            };
 
+            auto parseGptAtLba = [&](uint64_t headerLba, bool isBackup) -> GptCandidate {
+                GptCandidate cand{};
+                uint64_t hdrByteOff = 0;
+                if (headerLba == 0 || headerLba >= totalSectors ||
+                    !detail::SafeMul(headerLba, sectorSize, hdrByteOff)) {
+                    return cand;
+                }
+
+                std::vector<uint8_t> hdr(sectorSize, 0);
+                if (!ReadBytes(hdrByteOff, sectorSize, hdr.data()) ||
+                    std::memcmp(hdr.data(), "EFI PART", 8) != 0) {
+                    return cand;
+                }
+
+                cand.signatureValid = true;
+                std::memcpy(&cand.revision, hdr.data() + 8, sizeof(cand.revision));
+                std::memcpy(&cand.headerSize, hdr.data() + 12, sizeof(cand.headerSize));
+                std::memcpy(&cand.headerCrc32Stored, hdr.data() + 16, sizeof(cand.headerCrc32Stored));
+                std::memcpy(&cand.currentLba, hdr.data() + 24, sizeof(cand.currentLba));
+                std::memcpy(&cand.backupLba, hdr.data() + 32, sizeof(cand.backupLba));
+                std::memcpy(&cand.firstUsableLba, hdr.data() + 40, sizeof(cand.firstUsableLba));
+                std::memcpy(&cand.lastUsableLba, hdr.data() + 48, sizeof(cand.lastUsableLba));
+                std::memcpy(cand.diskGuid.data(), hdr.data() + 56, 16);
+                std::memcpy(&cand.partitionEntryLba, hdr.data() + 72, sizeof(cand.partitionEntryLba));
+                std::memcpy(&cand.numEntries, hdr.data() + 80, sizeof(cand.numEntries));
+                std::memcpy(&cand.entrySize, hdr.data() + 84, sizeof(cand.entrySize));
+                std::memcpy(&cand.entriesCrc32Stored, hdr.data() + 88, sizeof(cand.entriesCrc32Stored));
+
+                if (cand.headerSize >= 92U && cand.headerSize <= sectorSize) {
+                    std::vector<uint8_t> hdrCopy(hdr.begin(), hdr.begin() + cand.headerSize);
+                    std::memset(hdrCopy.data() + 16, 0, 4); // Zero CRC32 field before computing
+                    cand.headerCrc32Computed = ComputeCrc32(hdrCopy.data(), hdrCopy.size());
+                    cand.headerCrc32Valid = (cand.headerCrc32Computed == cand.headerCrc32Stored);
+                }
+
+                cand.usableRangeValid = (cand.firstUsableLba == 0 && cand.lastUsableLba == 0) ||
+                                        (cand.firstUsableLba <= cand.lastUsableLba &&
+                                         cand.lastUsableLba < totalSectors);
+
+                if (cand.entrySize >= 128U && cand.entrySize <= 4096U &&
+                    cand.numEntries > 0U && cand.numEntries <= 1024U &&
+                    cand.partitionEntryLba >= 2ULL && cand.partitionEntryLba < totalSectors) {
+                    uint64_t entryByteOff = 0;
+                    const uint64_t tableSize64 = static_cast<uint64_t>(cand.numEntries) *
+                                                 static_cast<uint64_t>(cand.entrySize);
+                    const uint64_t maxEndOff = isBackup ? hdrByteOff : virtualSize;
+                    if (detail::SafeMul(cand.partitionEntryLba, sectorSize, entryByteOff) &&
+                        entryByteOff <= maxEndOff &&
+                        tableSize64 <= (maxEndOff - entryByteOff)) {
+                        cand.entryTable.assign(static_cast<size_t>(tableSize64), 0);
+                        if (ReadBytes(entryByteOff, cand.entryTable.size(), cand.entryTable.data())) {
+                            cand.entryTableRead = true;
+                            cand.entriesCrc32Computed = ComputeCrc32(cand.entryTable.data(), cand.entryTable.size());
+                            cand.entriesCrc32Valid = (cand.entriesCrc32Computed == cand.entriesCrc32Stored);
+                        } else {
+                            cand.entryTable.clear();
+                        }
+                    }
+                }
+                return cand;
+            };
+
+            auto populateActiveGpt = [&](const GptCandidate& active) {
                 info.isGpt = true;
                 info.gptHeaderValid = true;
-                std::memcpy(&info.gptRevision, gptHeader.data() + 8, sizeof(info.gptRevision));
-                std::memcpy(&info.gptHeaderSize, gptHeader.data() + 12, sizeof(info.gptHeaderSize));
-                std::memcpy(&info.gptHeaderCrc32Stored, gptHeader.data() + 16, sizeof(info.gptHeaderCrc32Stored));
-                std::memcpy(&info.gptCurrentLba, gptHeader.data() + 24, sizeof(info.gptCurrentLba));
-                std::memcpy(&info.gptBackupLba, gptHeader.data() + 32, sizeof(info.gptBackupLba));
-                std::memcpy(&info.gptFirstUsableLba, gptHeader.data() + 40, sizeof(info.gptFirstUsableLba));
-                std::memcpy(&info.gptLastUsableLba, gptHeader.data() + 48, sizeof(info.gptLastUsableLba));
-                std::memcpy(info.gptDiskGuid.data(), gptHeader.data() + 56, 16);
-                std::memcpy(&info.gptPartitionEntryLba, gptHeader.data() + 72, sizeof(info.gptPartitionEntryLba));
-                std::memcpy(&info.gptNumEntries, gptHeader.data() + 80, sizeof(info.gptNumEntries));
-                std::memcpy(&info.gptEntrySize, gptHeader.data() + 84, sizeof(info.gptEntrySize));
-                std::memcpy(&info.gptEntriesCrc32Stored, gptHeader.data() + 88, sizeof(info.gptEntriesCrc32Stored));
+                info.gptRevision = active.revision;
+                info.gptHeaderSize = active.headerSize;
+                info.gptHeaderCrc32Stored = active.headerCrc32Stored;
+                info.gptHeaderCrc32Computed = active.headerCrc32Computed;
+                info.gptHeaderCrc32Valid = active.headerCrc32Valid;
+                info.gptCurrentLba = active.currentLba;
+                info.gptBackupLba = active.backupLba;
+                info.gptFirstUsableLba = active.firstUsableLba;
+                info.gptLastUsableLba = active.lastUsableLba;
+                info.gptDiskGuid = active.diskGuid;
+                info.gptPartitionEntryLba = active.partitionEntryLba;
+                info.gptNumEntries = active.numEntries;
+                info.gptEntrySize = active.entrySize;
+                info.gptEntriesCrc32Stored = active.entriesCrc32Stored;
+                info.gptEntriesCrc32Computed = active.entriesCrc32Computed;
+                info.gptEntriesCrc32Valid = active.entriesCrc32Valid;
 
-                if (info.gptHeaderSize >= 92 && info.gptHeaderSize <= sectorSize) {
-                    std::vector<uint8_t> hdrCopy(gptHeader.begin(), gptHeader.begin() + info.gptHeaderSize);
-                    std::memset(hdrCopy.data() + 16, 0, 4); // Zero CRC32 field before computing
-                    info.gptHeaderCrc32Computed = ComputeCrc32(hdrCopy.data(), hdrCopy.size());
-                    info.gptHeaderCrc32Valid = (info.gptHeaderCrc32Computed == info.gptHeaderCrc32Stored);
-                }
+                uint32_t partIdx = 1;
+                for (uint32_t p = 0; p < active.numEntries; ++p) {
+                    const size_t entryByteOff = static_cast<size_t>(p) * static_cast<size_t>(active.entrySize);
+                    const uint8_t* pEntry = active.entryTable.data() + entryByteOff;
 
-                // Check Backup GPT header if backupLba lies inside virtual disk
-                const uint64_t totalSectors = GetVirtualSize() / sectorSize;
-                if (info.gptBackupLba > 1 && info.gptBackupLba < totalSectors) {
-                    std::vector<uint8_t> backupHdr(sectorSize, 0);
-                    if (ReadBytes(info.gptBackupLba * sectorSize, sectorSize, backupHdr.data()) &&
-                        std::memcmp(backupHdr.data(), "EFI PART", 8) == 0) {
-                        info.gptBackupHeaderPresent = true;
-                        uint32_t bakHdrSize = 0;
-                        uint32_t bakStoredCrc = 0;
-                        std::memcpy(&bakHdrSize, backupHdr.data() + 12, sizeof(bakHdrSize));
-                        std::memcpy(&bakStoredCrc, backupHdr.data() + 16, sizeof(bakStoredCrc));
-                        if (bakHdrSize >= 92 && bakHdrSize <= sectorSize) {
-                            std::vector<uint8_t> bakCopy(backupHdr.begin(), backupHdr.begin() + bakHdrSize);
-                            std::memset(bakCopy.data() + 16, 0, 4);
-                            info.gptBackupHeaderCrc32Valid = (ComputeCrc32(bakCopy.data(), bakCopy.size()) == bakStoredCrc);
+                    // Empty Partition Type GUID is all zeros
+                    bool allZero = true;
+                    for (int b = 0; b < 16; ++b) {
+                        if (pEntry[b] != 0) { allZero = false; break; }
+                    }
+                    if (allZero) continue;
+
+                    uint64_t firstLba = 0;
+                    uint64_t lastLba = 0;
+                    std::memcpy(&firstLba, pEntry + 32, sizeof(firstLba));
+                    std::memcpy(&lastLba, pEntry + 40, sizeof(lastLba));
+                    if (lastLba < firstLba) continue;
+
+                    const uint64_t deltaLba = lastLba - firstLba;
+                    if (deltaLba == std::numeric_limits<uint64_t>::max()) continue;
+                    const uint64_t sectorCount = deltaLba + 1ULL;
+                    uint64_t startBytes = 0;
+                    uint64_t lenBytes = 0;
+                    uint64_t endBytes = 0;
+                    if (!detail::SafeMul(firstLba, sectorSize, startBytes) ||
+                        !detail::SafeMul(sectorCount, sectorSize, lenBytes) ||
+                        !detail::SafeAdd(startBytes, lenBytes, endBytes)) {
+                        continue;
+                    }
+
+                    VirtualPartition vp{};
+                    vp.index = partIdx++;
+                    vp.startSector = firstLba;
+                    vp.sectorCount = sectorCount;
+                    vp.startOffsetBytes = startBytes;
+                    vp.lengthBytes = lenBytes;
+                    vp.isGpt = true;
+                    std::memcpy(vp.typeGuid.data(), pEntry + 0, 16);
+                    std::memcpy(vp.uniqueGuid.data(), pEntry + 16, 16);
+
+                    // Extract UTF-16LE GPT partition name (bytes 56..127, 36 code units)
+                    for (size_t u = 0; u < 36; ++u) {
+                        uint16_t ch = 0;
+                        std::memcpy(&ch, pEntry + 56 + u * 2, sizeof(ch));
+                        if (ch == 0) break;
+                        if (ch >= 0x20 && ch <= 0x7E) {
+                            vp.partName.push_back(static_cast<char>(ch));
                         }
                     }
-                }
-
-                if (info.gptEntrySize >= 128 && info.gptEntrySize <= 4096 &&
-                    info.gptNumEntries > 0 && info.gptNumEntries <= 1024 &&
-                    info.gptPartitionEntryLba <= (std::numeric_limits<uint64_t>::max() / sectorSize)) {
-
-                    const uint64_t tableSize64 = static_cast<uint64_t>(info.gptNumEntries) *
-                                                 static_cast<uint64_t>(info.gptEntrySize);
-                    std::vector<uint8_t> entryTable(static_cast<size_t>(tableSize64), 0);
-                    if (ReadBytes(info.gptPartitionEntryLba * sectorSize, entryTable.size(), entryTable.data())) {
-                        info.gptEntriesCrc32Computed = ComputeCrc32(entryTable.data(), entryTable.size());
-                        info.gptEntriesCrc32Valid = (info.gptEntriesCrc32Computed == info.gptEntriesCrc32Stored);
-
-                        uint32_t partIdx = 1;
-                        for (uint32_t p = 0; p < info.gptNumEntries; ++p) {
-                            const size_t entryByteOff = static_cast<size_t>(p) * static_cast<size_t>(info.gptEntrySize);
-                            const uint8_t* pEntry = entryTable.data() + entryByteOff;
-
-                            // Empty Partition Type GUID is all zeros
-                            bool allZero = true;
-                            for (int b = 0; b < 16; ++b) {
-                                if (pEntry[b] != 0) { allZero = false; break; }
-                            }
-                            if (allZero) continue;
-
-                            uint64_t firstLba = 0;
-                            uint64_t lastLba = 0;
-                            std::memcpy(&firstLba, pEntry + 32, sizeof(firstLba));
-                            std::memcpy(&lastLba, pEntry + 40, sizeof(lastLba));
-                            if (lastLba < firstLba) continue;
-
-                            const uint64_t deltaLba = lastLba - firstLba;
-                            if (deltaLba == std::numeric_limits<uint64_t>::max()) continue;
-                            const uint64_t sectorCount = deltaLba + 1ULL;
-                            if (firstLba > (std::numeric_limits<uint64_t>::max() / sectorSize) ||
-                                sectorCount > (std::numeric_limits<uint64_t>::max() / sectorSize)) {
-                                continue;
-                            }
-
-                            VirtualPartition vp{};
-                            vp.index = partIdx++;
-                            vp.startSector = firstLba;
-                            vp.sectorCount = sectorCount;
-                            vp.startOffsetBytes = firstLba * sectorSize;
-                            vp.lengthBytes = sectorCount * sectorSize;
-                            vp.isGpt = true;
-                            std::memcpy(vp.typeGuid.data(), pEntry + 0, 16);
-                            std::memcpy(vp.uniqueGuid.data(), pEntry + 16, 16);
-
-                            // Extract UTF-16LE GPT partition name (bytes 56..127, 36 code units)
-                            for (size_t u = 0; u < 36; ++u) {
-                                uint16_t ch = 0;
-                                std::memcpy(&ch, pEntry + 56 + u * 2, sizeof(ch));
-                                if (ch == 0) break;
-                                if (ch >= 0x20 && ch <= 0x7E) {
-                                    vp.partName.push_back(static_cast<char>(ch));
-                                }
-                            }
-                            while (!vp.partName.empty() && vp.partName.back() == ' ') {
-                                vp.partName.pop_back();
-                            }
-
-                            ProbePartitionFilesystem(vp);
-                            info.partitions.push_back(std::move(vp));
-                        }
+                    while (!vp.partName.empty() && vp.partName.back() == ' ') {
+                        vp.partName.pop_back();
                     }
+
+                    ProbePartitionFilesystem(vp);
+                    info.partitions.push_back(std::move(vp));
+                }
+            };
+
+            // 1. Parse and validate Primary GPT Header at LBA 1
+            const GptCandidate primary = parseGptAtLba(1ULL, false);
+            info.gptPrimaryHeaderPresent = primary.signatureValid;
+            info.gptPrimaryHeaderCrc32Valid = primary.headerCrc32Valid;
+            info.gptPrimaryEntriesCrc32Valid = (primary.entryTableRead && primary.entriesCrc32Valid);
+
+            const bool primaryValid = primary.signatureValid &&
+                                      primary.headerCrc32Valid &&
+                                      primary.entryTableRead &&
+                                      primary.entriesCrc32Valid &&
+                                      primary.usableRangeValid;
+            info.gptPrimaryHeaderValid = primaryValid;
+
+            // 2. Determine Backup GPT LBA (UEFI spec mandates totalSectors - 1)
+            const uint64_t canonicalBackupLba = (totalSectors >= 4ULL) ? (totalSectors - 1ULL) : 0ULL;
+            if (primaryValid) {
+                populateActiveGpt(primary);
+
+                // Probe Backup GPT header & entry array for full dual-copy health telemetry
+                const uint64_t backupProbeLba =
+                    (primary.backupLba > 1ULL && primary.backupLba < totalSectors)
+                        ? primary.backupLba
+                        : canonicalBackupLba;
+                if (backupProbeLba > 1ULL) {
+                    const GptCandidate backup = parseGptAtLba(backupProbeLba, true);
+                    info.gptBackupHeaderPresent = backup.signatureValid;
+                    info.gptBackupHeaderCrc32Valid = backup.headerCrc32Valid;
+                    info.gptBackupEntriesCrc32Valid = (backup.entryTableRead && backup.entriesCrc32Valid);
+                }
+            } else if (canonicalBackupLba > 1ULL) {
+                // 3. Primary GPT (LBA 1) is corrupted -> Automatic Failover to Backup GPT at totalSectors - 1
+                const GptCandidate backup = parseGptAtLba(canonicalBackupLba, true);
+                info.gptBackupHeaderPresent = backup.signatureValid;
+                info.gptBackupHeaderCrc32Valid = backup.headerCrc32Valid;
+                info.gptBackupEntriesCrc32Valid = (backup.entryTableRead && backup.entriesCrc32Valid);
+
+                const bool backupValid = backup.signatureValid &&
+                                         backup.headerCrc32Valid &&
+                                         backup.currentLba == canonicalBackupLba &&
+                                         backup.entryTableRead &&
+                                         backup.entriesCrc32Valid &&
+                                         backup.usableRangeValid;
+                if (backupValid) {
+                    info.gptUsedBackupFallback = true;
+                    populateActiveGpt(backup);
+                } else {
+                    // Both Primary and Backup GPT headers/arrays are invalid -> reject cleanly
+                    info.isGpt = false;
+                    info.gptHeaderValid = false;
+                    info.gptHeaderSize = primary.headerSize;
+                    info.gptHeaderCrc32Stored = primary.headerCrc32Stored;
+                    info.gptHeaderCrc32Computed = primary.headerCrc32Computed;
+                    info.gptHeaderCrc32Valid = false;
+                    info.gptEntriesCrc32Stored = primary.entriesCrc32Stored;
+                    info.gptEntriesCrc32Computed = primary.entriesCrc32Computed;
+                    info.gptEntriesCrc32Valid = false;
                 }
             }
         }
 
-        // If not GPT or GPT had no partitions, parse legacy MBR table
-        if (info.partitions.empty() && !info.isGpt) {
+        // If not GPT (and not a Protective MBR), parse legacy MBR partition table
+        if (info.partitions.empty() && !info.isGpt && !info.hasProtectiveMbr) {
             uint32_t partIdx = 1;
             for (int i = 0; i < 4; ++i) {
                 const size_t entryOffset = 446 + (static_cast<size_t>(i) * 16);
@@ -443,16 +655,24 @@ public:
             outReport.errors.push_back("EOF boundary clip or post-EOF stream recovery failed");
         }
 
-        // 3. Partition table & GPT CRC32 verification
+        // 3. Partition table & GPT CRC32 verification (including Primary -> Backup failover status)
         outReport.partitionTable = InspectPartitionTable();
         outReport.partitionTableChecked = true;
         const auto& pt = outReport.partitionTable;
 
         if (pt.hasProtectiveMbr && !pt.gptHeaderValid) {
             outReport.gptCrcValid = false;
-            outReport.errors.push_back("Protective MBR (0xEE) present, but Primary GPT header at LBA 1 is missing or corrupted");
+            outReport.errors.push_back(
+                "Protective MBR (0xEE) present, but both Primary (LBA 1) and Backup GPT headers are missing or corrupted");
         } else if (pt.gptHeaderValid) {
-            if (pt.gptHeaderSize < 92 || pt.gptHeaderSize > sectorSize) {
+            if (pt.gptUsedBackupFallback) {
+                outReport.gptCrcValid = false;
+                outReport.errors.push_back(
+                    "Primary GPT (LBA 1) is corrupted; partition table recovered via Backup GPT failover at LBA " +
+                    std::to_string(pt.gptCurrentLba));
+                outReport.warnings.push_back(
+                    "Backup GPT header & partition entry array CRC32 verified cleanly; repair Primary GPT at LBA 1");
+            } else if (pt.gptHeaderSize < 92 || pt.gptHeaderSize > sectorSize) {
                 outReport.gptCrcValid = false;
                 outReport.errors.push_back("Invalid GPT headerSize (" + std::to_string(pt.gptHeaderSize) + ")");
             } else {
@@ -475,26 +695,33 @@ public:
                 if (pt.gptCurrentLba != 1) {
                     outReport.warnings.push_back("Primary GPT currentLba is " + std::to_string(pt.gptCurrentLba) + " (expected 1)");
                 }
-                if (pt.gptBackupHeaderPresent && !pt.gptBackupHeaderCrc32Valid) {
-                    outReport.warnings.push_back("Backup GPT header present but CRC32 mismatch");
+                if (pt.gptBackupHeaderPresent && (!pt.gptBackupHeaderCrc32Valid || !pt.gptBackupEntriesCrc32Valid)) {
+                    outReport.warnings.push_back("Backup GPT header or entry array CRC32 mismatch");
                 }
             }
         }
 
-        // 4. Verify every partition's bounds and boundary sector readability
+        // 4. Verify every partition's bounds, boundary sector readability, and filesystem superblock checksums
         std::vector<uint8_t> partProbe(sectorSize, 0);
         for (const auto& p : pt.partitions) {
-            if (p.startOffsetBytes > virtualSize || p.lengthBytes > virtualSize - p.startOffsetBytes) {
+            if (p.lengthBytes < sectorSize ||
+                p.startOffsetBytes > virtualSize ||
+                p.lengthBytes > virtualSize - p.startOffsetBytes) {
                 outReport.partitionBoundsValid = false;
                 outReport.errors.push_back("Partition " + std::to_string(p.index) + " exceeds virtual disk capacity");
                 continue;
             }
             const bool okPartFirst = ReadBytes(p.startOffsetBytes, sectorSize, partProbe.data());
-            const uint64_t partLastOff = p.startOffsetBytes + p.lengthBytes - sectorSize;
+            const uint64_t partLastOff = p.startOffsetBytes + (p.lengthBytes - sectorSize);
             const bool okPartLast = ReadBytes(partLastOff, sectorSize, partProbe.data());
             if (!okPartFirst || !okPartLast) {
                 outReport.partitionBoundsValid = false;
                 outReport.errors.push_back("Partition " + std::to_string(p.index) + " boundary sector read failed");
+            }
+            if (p.fsSuperblockCorrupt) {
+                outReport.errors.push_back(
+                    "Partition " + std::to_string(p.index) + " (" + FsFormatToString(p.detectedFs) +
+                    ") has a corrupted superblock checksum");
             }
         }
 
@@ -510,19 +737,22 @@ public:
 
 private:
     void ProbePartitionFilesystem(VirtualPartition& part) {
-        // Read up to first 256 KiB of partition to detect filesystem format & label (including ZFS Label 0 Uberblocks)
+        // Read up to first 256 KiB of partition to detect filesystem format, label & superblock checksum
         constexpr size_t PROBE_SIZE = 262144;
         const size_t toRead = static_cast<size_t>(std::min<uint64_t>(PROBE_SIZE, part.lengthBytes));
         if (toRead < 512) return;
 
         std::vector<uint8_t> probeBuf(toRead, 0);
         if (ReadBytes(part.startOffsetBytes, toRead, probeBuf.data())) {
-            std::string label;
-            part.detectedFs = DiskFormatDetector::DetectFormatFromBuffer(
-                std::span<const uint8_t>(probeBuf.data(), toRead),
-                &label
+            FsProbeResult probe = DiskFormatDetector::ProbeBuffer(
+                std::span<const uint8_t>(probeBuf.data(), toRead)
             );
-            part.fsLabel = std::move(label);
+            part.detectedFs = probe.format;
+            part.fsLabel = std::move(probe.label);
+            part.fsVersionDetail = std::move(probe.versionDetail);
+            part.fsChecksumChecked = probe.superblockChecksumPresent;
+            part.fsChecksumValid = probe.superblockChecksumValid;
+            part.fsSuperblockCorrupt = probe.corruptSuperblock;
         }
     }
 };
@@ -536,8 +766,9 @@ public:
                                          std::string* outError = nullptr,
                                          VirtualDiskFormat format = VirtualDiskFormat::RawImage,
                                          uint64_t baseOffsetBytes = 0,
-                                         uint64_t declaredSizeBytes = 0) {
-        auto disk = std::unique_ptr<RawDisk>(new RawDisk(path, format, baseOffsetBytes, declaredSizeBytes));
+                                         uint64_t declaredSizeBytes = 0,
+                                         bool readWrite = false) {
+        auto disk = std::unique_ptr<RawDisk>(new RawDisk(path, format, baseOffsetBytes, declaredSizeBytes, readWrite));
         if (!disk->Initialize(outError)) {
             return nullptr;
         }
@@ -548,11 +779,22 @@ public:
     uint64_t GetVirtualSize() const noexcept override { return m_VirtualSize; }
     uint32_t GetSectorSize() const noexcept override { return 512; }
     const std::filesystem::path& GetPath() const noexcept override { return m_Path; }
+    bool IsReadWrite() const noexcept override { return m_ReadWrite; }
 
     void Close() noexcept override {
         if (m_File.is_open()) {
+            if (m_ReadWrite) {
+                m_File.flush();
+            }
             m_File.close();
         }
+    }
+
+    bool Flush() override {
+        if (!m_File.is_open()) return false;
+        if (!m_ReadWrite) return true;
+        m_File.flush();
+        return static_cast<bool>(m_File);
     }
 
     bool ReadBytes(uint64_t byteOffset, size_t length, void* outBuffer) override {
@@ -568,28 +810,61 @@ public:
             std::memset(dst + remaining, 0, length - remaining);
         }
 
-        if (m_BaseOffset > (std::numeric_limits<uint64_t>::max() - byteOffset)) {
+        uint64_t fileOffset = 0;
+        uint64_t endOffset = 0;
+        if (!detail::SafeAdd(m_BaseOffset, byteOffset, fileOffset) ||
+            !detail::SafeAdd(fileOffset, remaining, endOffset) ||
+            !detail::FitsStreamOff(endOffset) ||
+            !detail::FitsStreamSize(remaining)) {
             return false;
         }
-        const uint64_t fileOffset = m_BaseOffset + byteOffset;
 
         m_File.clear();
         m_File.seekg(static_cast<std::streamoff>(fileOffset), std::ios::beg);
+        if (!m_File) return false;
         m_File.read(reinterpret_cast<char*>(dst), static_cast<std::streamsize>(remaining));
         const std::streamsize got = m_File.gcount();
         if (got < static_cast<std::streamsize>(remaining)) {
             const size_t valid = got > 0 ? static_cast<size_t>(got) : 0;
             std::memset(dst + valid, 0, remaining - valid);
+            m_File.clear();
         }
         return true;
     }
 
+    bool WriteBytes(uint64_t byteOffset, size_t length, const void* inBuffer) override {
+        if (!m_File.is_open() || !m_ReadWrite || inBuffer == nullptr) return false;
+        if (byteOffset >= m_VirtualSize) return false;
+        if (length == 0) return true;
+        if (length > (m_VirtualSize - byteOffset)) return false;
+
+        uint64_t fileOffset = 0;
+        uint64_t endOffset = 0;
+        if (!detail::SafeAdd(m_BaseOffset, byteOffset, fileOffset) ||
+            !detail::SafeAdd(fileOffset, length, endOffset) ||
+            !detail::FitsStreamOff(endOffset) ||
+            !detail::FitsStreamSize(length)) {
+            return false;
+        }
+
+        if (!detail::WriteExactAt(m_File, fileOffset, inBuffer, length)) {
+            return false;
+        }
+        m_File.flush();
+        return static_cast<bool>(m_File);
+    }
+
 private:
-    RawDisk(std::filesystem::path path, VirtualDiskFormat format, uint64_t baseOffset, uint64_t declaredSize)
-        : m_Path(std::move(path)), m_Format(format), m_BaseOffset(baseOffset), m_DeclaredSize(declaredSize) {}
+    RawDisk(std::filesystem::path path, VirtualDiskFormat format, uint64_t baseOffset,
+            uint64_t declaredSize, bool readWrite)
+        : m_Path(std::move(path)), m_Format(format), m_BaseOffset(baseOffset),
+          m_DeclaredSize(declaredSize), m_ReadWrite(readWrite) {}
 
     bool Initialize(std::string* outError) {
-        m_File.open(m_Path, std::ios::binary);
+        const std::ios::openmode mode = m_ReadWrite
+            ? (std::ios::binary | std::ios::in | std::ios::out)
+            : (std::ios::binary | std::ios::in);
+        m_File.open(m_Path, mode);
         if (!m_File.is_open()) {
             if (outError) *outError = "Failed to open raw disk file: " + m_Path.string();
             return false;
@@ -608,15 +883,27 @@ private:
 
         const uint64_t backedBytes = fileSize - m_BaseOffset;
         m_VirtualSize = (m_DeclaredSize > 0) ? m_DeclaredSize : backedBytes;
-        return m_VirtualSize > 0;
+        uint64_t endOffset = 0;
+        if (m_VirtualSize == 0 ||
+            !detail::SafeAdd(m_BaseOffset, m_VirtualSize, endOffset) ||
+            !detail::FitsStreamOff(endOffset)) {
+            if (outError) *outError = "Raw disk extent offset/size overflow";
+            return false;
+        }
+        if (m_DeclaredSize > 0 && m_DeclaredSize > backedBytes) {
+            if (outError) *outError = "Flat disk extent declared size exceeds backing file";
+            return false;
+        }
+        return true;
     }
 
     std::filesystem::path m_Path;
-    std::ifstream         m_File;
+    std::fstream          m_File;
     VirtualDiskFormat     m_Format{VirtualDiskFormat::RawImage};
     uint64_t              m_BaseOffset{0};
     uint64_t              m_DeclaredSize{0};
     uint64_t              m_VirtualSize{0};
+    bool                  m_ReadWrite{false};
 };
 
 // ============================================================================
@@ -624,8 +911,10 @@ private:
 // ============================================================================
 class VhdDisk final : public IVirtualDisk {
 public:
-    static std::unique_ptr<VhdDisk> Open(const std::filesystem::path& path, std::string* outError = nullptr) {
-        auto disk = std::unique_ptr<VhdDisk>(new VhdDisk(path));
+    static std::unique_ptr<VhdDisk> Open(const std::filesystem::path& path,
+                                         std::string* outError = nullptr,
+                                         bool readWrite = false) {
+        auto disk = std::unique_ptr<VhdDisk>(new VhdDisk(path, readWrite));
         if (!disk->Initialize(outError)) {
             return nullptr;
         }
@@ -636,11 +925,22 @@ public:
     uint64_t GetVirtualSize() const noexcept override { return m_VirtualSize; }
     uint32_t GetSectorSize() const noexcept override { return 512; }
     const std::filesystem::path& GetPath() const noexcept override { return m_Path; }
+    bool IsReadWrite() const noexcept override { return m_ReadWrite; }
 
     void Close() noexcept override {
         if (m_File.is_open()) {
+            if (m_ReadWrite) {
+                m_File.flush();
+            }
             m_File.close();
         }
+    }
+
+    bool Flush() override {
+        if (!m_File.is_open()) return false;
+        if (!m_ReadWrite) return true;
+        m_File.flush();
+        return static_cast<bool>(m_File);
     }
 
     bool ReadBytes(uint64_t byteOffset, size_t length, void* outBuffer) override {
@@ -660,13 +960,21 @@ public:
         }
 
         if (m_Format == VirtualDiskFormat::VhdFixed) {
+            uint64_t endOff = 0;
+            if (!detail::SafeAdd(currentOffset, remaining, endOff) ||
+                !detail::FitsStreamOff(endOff) ||
+                !detail::FitsStreamSize(remaining)) {
+                return false;
+            }
             m_File.clear();
             m_File.seekg(static_cast<std::streamoff>(currentOffset), std::ios::beg);
+            if (!m_File) return false;
             m_File.read(reinterpret_cast<char*>(dst), static_cast<std::streamsize>(remaining));
             const std::streamsize got = m_File.gcount();
             if (got < static_cast<std::streamsize>(remaining)) {
                 const size_t valid = got > 0 ? static_cast<size_t>(got) : 0;
                 std::memset(dst + valid, 0, remaining - valid);
+                m_File.clear();
             }
             return true;
         }
@@ -683,21 +991,25 @@ public:
                 std::memset(dst, 0, blockChunk);
             } else {
                 const uint64_t blockBaseOffset = static_cast<uint64_t>(m_Bat[static_cast<size_t>(blockIdx)]) * 512ULL;
+                if (blockBaseOffset < 512ULL ||
+                    blockBaseOffset > m_BackingFileSize ||
+                    (bitmapBytesTotal + m_BlockSize) > (m_BackingFileSize - blockBaseOffset)) {
+                    return false;
+                }
 
                 // Load per-block sector bitmap (MSB-first bit per 512-byte sector per Microsoft VHD spec)
                 if (m_CachedBitmapBlockIdx != blockIdx) {
                     m_CachedBitmap.assign(static_cast<size_t>(bitmapBytesTotal), 0);
                     m_File.clear();
                     m_File.seekg(static_cast<std::streamoff>(blockBaseOffset), std::ios::beg);
+                    if (!m_File) return false;
                     m_File.read(reinterpret_cast<char*>(m_CachedBitmap.data()), static_cast<std::streamsize>(bitmapBytesTotal));
-                    const std::streamsize got = m_File.gcount();
-                    if (got == static_cast<std::streamsize>(bitmapBytesTotal)) {
-                        m_CachedBitmapBlockIdx = blockIdx;
-                    } else {
-                        const size_t valid = got > 0 ? static_cast<size_t>(got) : 0;
-                        std::memset(m_CachedBitmap.data() + valid, 0, m_CachedBitmap.size() - valid);
+                    if (m_File.gcount() != static_cast<std::streamsize>(bitmapBytesTotal)) {
                         m_CachedBitmapBlockIdx = std::numeric_limits<uint64_t>::max();
+                        m_File.clear();
+                        return false;
                     }
+                    m_CachedBitmapBlockIdx = blockIdx;
                 }
 
                 auto isSectorAllocated = [&](uint32_t sec) -> bool {
@@ -715,7 +1027,7 @@ public:
 
                     const bool allocated = isSectorAllocated(sectorInBlock);
                     size_t runBytes = firstSectorBytes;
-                    uint32_t nextSec = sectorInBlock + 1;
+                    uint32_t nextSec = sectorInBlock + 1U;
                     while (blockDone + runBytes < blockChunk && isSectorAllocated(nextSec) == allocated) {
                         const size_t nextChunk = std::min<size_t>(blockChunk - (blockDone + runBytes), size_t(512));
                         runBytes += nextChunk;
@@ -727,13 +1039,21 @@ public:
                         std::memset(dst + blockDone, 0, runBytes);
                     } else {
                         const uint64_t dataFileOffset = blockBaseOffset + bitmapBytesTotal + curInBlock;
+                        uint64_t dataEnd = 0;
+                        if (!detail::SafeAdd(dataFileOffset, runBytes, dataEnd) ||
+                            dataEnd > m_BackingFileSize ||
+                            !detail::FitsStreamOff(dataEnd)) {
+                            return false;
+                        }
                         m_File.clear();
                         m_File.seekg(static_cast<std::streamoff>(dataFileOffset), std::ios::beg);
+                        if (!m_File) return false;
                         m_File.read(reinterpret_cast<char*>(dst + blockDone), static_cast<std::streamsize>(runBytes));
                         const std::streamsize got = m_File.gcount();
                         if (got < static_cast<std::streamsize>(runBytes)) {
                             const size_t valid = got > 0 ? static_cast<size_t>(got) : 0;
                             std::memset(dst + blockDone + valid, 0, runBytes - valid);
+                            m_File.clear();
                         }
                     }
 
@@ -747,6 +1067,153 @@ public:
         }
 
         return true;
+    }
+
+    bool WriteBytes(uint64_t byteOffset, size_t length, const void* inBuffer) override {
+        if (!m_File.is_open() || !m_ReadWrite || inBuffer == nullptr) return false;
+        if (byteOffset >= m_VirtualSize) return false;
+        if (length == 0) return true;
+        if (length > (m_VirtualSize - byteOffset)) return false;
+
+        const uint8_t* src = static_cast<const uint8_t*>(inBuffer);
+        size_t remaining = length;
+        uint64_t currentOffset = byteOffset;
+
+        if (m_Format == VirtualDiskFormat::VhdFixed) {
+            if (!detail::WriteExactAt(m_File, currentOffset, src, remaining)) {
+                return false;
+            }
+            m_File.flush();
+            return static_cast<bool>(m_File);
+        }
+
+        const uint64_t bitmapBytesTotal = static_cast<uint64_t>(m_BitmapSizeSectors) * 512ULL;
+        const uint64_t blockTotalBytes = bitmapBytesTotal + static_cast<uint64_t>(m_BlockSize);
+
+        while (remaining > 0) {
+            const uint64_t blockIdx = currentOffset / m_BlockSize;
+            const uint32_t inBlockOffset = static_cast<uint32_t>(currentOffset % m_BlockSize);
+            const size_t blockChunk = std::min<size_t>(remaining, static_cast<size_t>(m_BlockSize - inBlockOffset));
+
+            if (blockIdx >= m_Bat.size()) {
+                return false;
+            }
+
+            // Grow Dynamic VHD on demand when writing into an unallocated/sparse block
+            if (m_Bat[static_cast<size_t>(blockIdx)] == 0xFFFFFFFFU) {
+                const uint64_t minBlockStart = std::max<uint64_t>(
+                    1536ULL, m_BatOffset + static_cast<uint64_t>(m_Bat.size()) * sizeof(uint32_t));
+                const uint64_t rawBase = (m_HasTrailingFooter && m_BackingFileSize >= 512ULL)
+                    ? (m_BackingFileSize - 512ULL)
+                    : m_BackingFileSize;
+                uint64_t newBlockOffset = 0;
+                uint64_t newFooterOffset = 0;
+                uint64_t newFileEnd = 0;
+                if (!detail::AlignUp(std::max(rawBase, minBlockStart), 512ULL, newBlockOffset) ||
+                    newBlockOffset < 1536ULL ||
+                    (newBlockOffset / 512ULL) > 0xFFFFFFFEULL ||
+                    !detail::SafeAdd(newBlockOffset, blockTotalBytes, newFooterOffset) ||
+                    !detail::SafeAdd(newFooterOffset, 512ULL, newFileEnd) ||
+                    !detail::FitsStreamOff(newFileEnd)) {
+                    return false;
+                }
+
+                // Zero-initialize bitmap + block payload and preserve trailing VHD footer at new EOF
+                if (!detail::WriteZeroRegion(m_File, newBlockOffset, blockTotalBytes)) {
+                    return false;
+                }
+                if (!detail::WriteExactAt(m_File, newFooterOffset, &m_FooterCopy, sizeof(m_FooterCopy))) {
+                    return false;
+                }
+
+                const uint32_t newBatSec = static_cast<uint32_t>(newBlockOffset / 512ULL);
+                const uint32_t beBatSec = SwapBe32(newBatSec);
+                if (!detail::WriteExactAt(m_File, m_BatOffset + blockIdx * 4ULL, &beBatSec, sizeof(beBatSec))) {
+                    return false;
+                }
+
+                m_Bat[static_cast<size_t>(blockIdx)] = newBatSec;
+                m_BackingFileSize = newFileEnd;
+                m_HasTrailingFooter = true;
+                m_CachedBitmap.assign(static_cast<size_t>(bitmapBytesTotal), 0);
+                m_CachedBitmapBlockIdx = blockIdx;
+            }
+
+            const uint64_t blockBaseOffset = static_cast<uint64_t>(m_Bat[static_cast<size_t>(blockIdx)]) * 512ULL;
+            if (blockBaseOffset < 512ULL ||
+                blockBaseOffset > m_BackingFileSize ||
+                blockTotalBytes > (m_BackingFileSize - blockBaseOffset)) {
+                return false;
+            }
+
+            if (m_CachedBitmapBlockIdx != blockIdx) {
+                m_CachedBitmap.assign(static_cast<size_t>(bitmapBytesTotal), 0);
+                m_File.clear();
+                m_File.seekg(static_cast<std::streamoff>(blockBaseOffset), std::ios::beg);
+                if (!m_File) return false;
+                m_File.read(reinterpret_cast<char*>(m_CachedBitmap.data()), static_cast<std::streamsize>(bitmapBytesTotal));
+                if (m_File.gcount() != static_cast<std::streamsize>(bitmapBytesTotal)) {
+                    m_CachedBitmapBlockIdx = std::numeric_limits<uint64_t>::max();
+                    m_File.clear();
+                    return false;
+                }
+                m_CachedBitmapBlockIdx = blockIdx;
+            }
+
+            auto isSectorAllocated = [&](uint32_t sec) -> bool {
+                const size_t byteIdx = sec / 8U;
+                const uint8_t bitMask = static_cast<uint8_t>(0x80U >> (sec % 8U));
+                return byteIdx < m_CachedBitmap.size() && (m_CachedBitmap[byteIdx] & bitMask) != 0;
+            };
+            auto markSectorAllocated = [&](uint32_t sec) {
+                const size_t byteIdx = sec / 8U;
+                const uint8_t bitMask = static_cast<uint8_t>(0x80U >> (sec % 8U));
+                if (byteIdx < m_CachedBitmap.size()) {
+                    m_CachedBitmap[byteIdx] = static_cast<uint8_t>(m_CachedBitmap[byteIdx] | bitMask);
+                }
+            };
+
+            // For any unaligned or partial start/end sector whose bitmap bit was 0, zero its full
+            // 512-byte sector before writing the partial slice so untouched bytes never expose stale media.
+            const uint32_t firstSec = inBlockOffset / 512U;
+            const uint32_t lastSec = (inBlockOffset + static_cast<uint32_t>(blockChunk) - 1U) / 512U;
+            const bool firstSecPartial = ((inBlockOffset % 512U) != 0U) || (blockChunk < 512U);
+            if (firstSecPartial && !isSectorAllocated(firstSec)) {
+                if (!detail::WriteZeroRegion(m_File, blockBaseOffset + bitmapBytesTotal + static_cast<uint64_t>(firstSec) * 512ULL, 512ULL)) {
+                    return false;
+                }
+            }
+            if (((inBlockOffset + static_cast<uint32_t>(blockChunk)) % 512U) != 0U &&
+                lastSec != firstSec && !isSectorAllocated(lastSec)) {
+                if (!detail::WriteZeroRegion(m_File, blockBaseOffset + bitmapBytesTotal + static_cast<uint64_t>(lastSec) * 512ULL, 512ULL)) {
+                    return false;
+                }
+            }
+
+            if (!detail::WriteExactAt(m_File, blockBaseOffset + bitmapBytesTotal + inBlockOffset, src, blockChunk)) {
+                return false;
+            }
+
+            bool bitmapDirty = false;
+            for (uint32_t s = firstSec; s <= lastSec; ++s) {
+                if (!isSectorAllocated(s)) {
+                    markSectorAllocated(s);
+                    bitmapDirty = true;
+                }
+            }
+            if (bitmapDirty) {
+                if (!detail::WriteExactAt(m_File, blockBaseOffset, m_CachedBitmap.data(), m_CachedBitmap.size())) {
+                    return false;
+                }
+            }
+
+            src += blockChunk;
+            currentOffset += blockChunk;
+            remaining -= blockChunk;
+        }
+
+        m_File.flush();
+        return static_cast<bool>(m_File);
     }
 
     bool VerifyContainerHeader(std::string& outNote, bool& outChecksumChecked, bool& outChecksumValid) const override {
@@ -764,10 +1231,14 @@ public:
     }
 
 private:
-    explicit VhdDisk(std::filesystem::path path) : m_Path(std::move(path)) {}
+    VhdDisk(std::filesystem::path path, bool readWrite)
+        : m_Path(std::move(path)), m_ReadWrite(readWrite) {}
 
     bool Initialize(std::string* outError) {
-        m_File.open(m_Path, std::ios::binary);
+        const std::ios::openmode mode = m_ReadWrite
+            ? (std::ios::binary | std::ios::in | std::ios::out)
+            : (std::ios::binary | std::ios::in);
+        m_File.open(m_Path, mode);
         if (!m_File.is_open()) {
             if (outError) *outError = "Failed to open file: " + m_Path.string();
             return false;
@@ -778,6 +1249,7 @@ private:
             if (outError) *outError = "File too small to be a valid VHD (< 512 bytes)";
             return false;
         }
+        m_BackingFileSize = fileSize;
 
         // 1. Try reading footer from end of file
         VhdFooter footer{};
@@ -785,7 +1257,9 @@ private:
         m_File.seekg(static_cast<std::streamoff>(fileSize - 512), std::ios::beg);
         m_File.read(reinterpret_cast<char*>(&footer), 512);
 
-        if (m_File.gcount() != 512 || std::memcmp(footer.cookie, VHD_COOKIE_FOOTER, 8) != 0) {
+        if (m_File.gcount() == 512 && std::memcmp(footer.cookie, VHD_COOKIE_FOOTER, 8) == 0) {
+            m_HasTrailingFooter = true;
+        } else {
             // Also check offset 0 (dynamic VHD duplicate header)
             m_File.clear();
             m_File.seekg(0, std::ios::beg);
@@ -794,7 +1268,9 @@ private:
                 if (outError) *outError = "Invalid VHD cookie signature ('conectix' expected)";
                 return false;
             }
+            m_HasTrailingFooter = false;
         }
+        m_FooterCopy = footer;
 
         const uint32_t storedFooterChecksum = SwapBe32(footer.checksum);
         if (storedFooterChecksum != 0) {
@@ -807,12 +1283,16 @@ private:
 
         const uint32_t diskType = SwapBe32(footer.diskType);
         m_VirtualSize = SwapBe64(footer.currentSize);
-        if (m_VirtualSize == 0) {
-            if (outError) *outError = "Invalid VHD virtual size (0)";
+        if (m_VirtualSize == 0 || !detail::FitsStreamOff(m_VirtualSize)) {
+            if (outError) *outError = "Invalid VHD virtual size (zero or exceeds 63-bit offset range)";
             return false;
         }
 
         if (diskType == static_cast<uint32_t>(VhdDiskType::Fixed)) {
+            if (m_VirtualSize > fileSize - 512ULL) {
+                if (outError) *outError = "Fixed VHD virtual size exceeds backing file payload";
+                return false;
+            }
             m_Format = VirtualDiskFormat::VhdFixed;
             return true;
         }
@@ -820,7 +1300,8 @@ private:
         if (diskType == static_cast<uint32_t>(VhdDiskType::Dynamic)) {
             m_Format = VirtualDiskFormat::VhdDynamic;
             const uint64_t dynOffset = SwapBe64(footer.dataOffset);
-            if (fileSize < 1024 || dynOffset == 0xFFFFFFFFFFFFFFFFULL || dynOffset > fileSize - 1024) {
+            if (fileSize < 1536ULL || dynOffset < 512ULL ||
+                dynOffset == 0xFFFFFFFFFFFFFFFFULL || dynOffset > fileSize - 1024ULL) {
                 if (outError) *outError = "Invalid dynamic VHD header offset";
                 return false;
             }
@@ -859,16 +1340,26 @@ private:
             const uint32_t sectorsPerBlock = m_BlockSize / 512U;
             const uint32_t bitmapBytes = (sectorsPerBlock + 7U) / 8U;
             m_BitmapSizeSectors = (bitmapBytes + 511U) / 512U;
+            const uint64_t bitmapBytesTotal = static_cast<uint64_t>(m_BitmapSizeSectors) * 512ULL;
+            uint64_t blockTotalBytes = 0;
+            if (!detail::SafeAdd(bitmapBytesTotal, m_BlockSize, blockTotalBytes)) {
+                if (outError) *outError = "Dynamic VHD block stride overflow";
+                return false;
+            }
 
             const uint64_t batOffset = SwapBe64(dyn.tableOffset);
             const uint32_t maxEntries = SwapBe32(dyn.maxTableEntries);
             constexpr uint32_t MAX_VHD_BAT_ENTRIES = 1048576U; // 4 MiB max BAT
             const uint64_t batBytes = static_cast<uint64_t>(maxEntries) * sizeof(uint32_t);
+            uint64_t maxCoveredBytes = 0;
             if (maxEntries == 0 || maxEntries > MAX_VHD_BAT_ENTRIES ||
-                batOffset > fileSize || batBytes > fileSize - batOffset) {
+                batOffset < 512ULL || batOffset > fileSize || batBytes > fileSize - batOffset ||
+                !detail::SafeMul(maxEntries, m_BlockSize, maxCoveredBytes) ||
+                m_VirtualSize > maxCoveredBytes) {
                 if (outError) *outError = "Corrupted VHD BAT table configuration";
                 return false;
             }
+            m_BatOffset = batOffset;
 
             m_Bat.resize(maxEntries);
             m_File.clear();
@@ -879,9 +1370,16 @@ private:
                 return false;
             }
 
-            // Convert BAT entries from Big-Endian to Host
+            // Convert BAT entries from Big-Endian to Host and verify allocated offsets lie within file
             for (auto& entry : m_Bat) {
                 entry = SwapBe32(entry);
+                if (entry != 0xFFFFFFFFU) {
+                    const uint64_t blockBase = static_cast<uint64_t>(entry) * 512ULL;
+                    if (entry == 0U || blockBase > fileSize || blockTotalBytes > (fileSize - blockBase)) {
+                        if (outError) *outError = "Corrupted VHD BAT entry points out of bounds";
+                        return false;
+                    }
+                }
             }
 
             return true;
@@ -892,15 +1390,20 @@ private:
     }
 
     std::filesystem::path m_Path;
-    std::ifstream         m_File;
+    std::fstream          m_File;
     VirtualDiskFormat     m_Format{VirtualDiskFormat::Unknown};
     uint64_t              m_VirtualSize{0};
+    uint64_t              m_BackingFileSize{0};
+    uint64_t              m_BatOffset{0};
     uint32_t              m_BlockSize{2097152};
     uint32_t              m_BitmapSizeSectors{1};
+    bool                  m_ReadWrite{false};
+    bool                  m_HasTrailingFooter{false};
     bool                  m_FooterChecksumPresent{false};
     bool                  m_FooterChecksumValid{true};
     bool                  m_DynChecksumPresent{false};
     bool                  m_DynChecksumValid{true};
+    VhdFooter             m_FooterCopy{};
     std::vector<uint32_t> m_Bat;
     std::vector<uint8_t>  m_CachedBitmap;
     uint64_t              m_CachedBitmapBlockIdx{std::numeric_limits<uint64_t>::max()};
@@ -911,8 +1414,10 @@ private:
 // ============================================================================
 class VhdxDisk final : public IVirtualDisk {
 public:
-    static std::unique_ptr<VhdxDisk> Open(const std::filesystem::path& path, std::string* outError = nullptr) {
-        auto disk = std::unique_ptr<VhdxDisk>(new VhdxDisk(path));
+    static std::unique_ptr<VhdxDisk> Open(const std::filesystem::path& path,
+                                          std::string* outError = nullptr,
+                                          bool readWrite = false) {
+        auto disk = std::unique_ptr<VhdxDisk>(new VhdxDisk(path, readWrite));
         if (!disk->Initialize(outError)) {
             return nullptr;
         }
@@ -923,11 +1428,35 @@ public:
     uint64_t GetVirtualSize() const noexcept override { return m_VirtualSize; }
     uint32_t GetSectorSize() const noexcept override { return m_LogicalSectorSize; }
     const std::filesystem::path& GetPath() const noexcept override { return m_Path; }
+    bool IsReadWrite() const noexcept override { return m_ReadWrite; }
 
     void Close() noexcept override {
         if (m_File.is_open()) {
+            if (m_ReadWrite) {
+                m_File.flush();
+            }
             m_File.close();
         }
+    }
+
+    bool Flush() override {
+        if (!m_File.is_open()) return false;
+        if (!m_ReadWrite) return true;
+        m_File.flush();
+        return static_cast<bool>(m_File);
+    }
+
+    bool VerifyContainerHeader(std::string& outNote, bool& outChecksumChecked, bool& outChecksumValid) const override {
+        outChecksumChecked = m_RegionChecksumPresent;
+        outChecksumValid = !m_RegionChecksumPresent || m_RegionChecksumValid;
+        if (!outChecksumValid) {
+            outNote = "VHDX region table CRC32C checksum mismatch";
+            return false;
+        }
+        outNote = m_RegionChecksumPresent
+            ? "VHDX region table CRC32C checksum verified"
+            : "VHDX metadata & BAT geometry validated";
+        return m_VirtualSize > 0 && m_BlockSize >= m_LogicalSectorSize;
     }
 
     bool ReadBytes(uint64_t byteOffset, size_t length, void* outBuffer) override {
@@ -953,9 +1482,12 @@ public:
 
             // In VHDX, sector bitmap blocks are interspersed in the BAT every ChunkRatio entries:
             // ChunkRatio = (1 << 23) * LogicalSectorSize / BlockSize
-            const uint64_t batEntryIndex = m_ChunkRatio > 0
-                ? (blockIdx + (blockIdx / m_ChunkRatio))
-                : blockIdx;
+            uint64_t batEntryIndex = blockIdx;
+            if (m_ChunkRatio > 0) {
+                if (!detail::SafeAdd(blockIdx, blockIdx / m_ChunkRatio, batEntryIndex)) {
+                    return false;
+                }
+            }
 
             if (batEntryIndex >= m_Bat.size()) {
                 std::memset(dst, 0, chunk);
@@ -965,18 +1497,33 @@ public:
                 const uint64_t fileOffsetMB = batEntry >> 20;
 
                 if (state == VhdxBlockFullyPresent || state == VhdxBlockPartiallyPresent) {
-                    const uint64_t blockFileOffset = (fileOffsetMB * 1048576ULL) + inBlockOffset;
+                    uint64_t blockBase = 0;
+                    uint64_t blockFileOffset = 0;
+                    uint64_t readEnd = 0;
+                    if (fileOffsetMB == 0 ||
+                        !detail::SafeMul(fileOffsetMB, 1048576ULL, blockBase) ||
+                        !detail::SafeAdd(blockBase, inBlockOffset, blockFileOffset) ||
+                        !detail::SafeAdd(blockFileOffset, chunk, readEnd) ||
+                        readEnd > m_BackingFileSize ||
+                        !detail::FitsStreamOff(readEnd)) {
+                        return false;
+                    }
                     m_File.clear();
                     m_File.seekg(static_cast<std::streamoff>(blockFileOffset), std::ios::beg);
+                    if (!m_File) return false;
                     m_File.read(reinterpret_cast<char*>(dst), static_cast<std::streamsize>(chunk));
                     const std::streamsize got = m_File.gcount();
                     if (got < static_cast<std::streamsize>(chunk)) {
                         const size_t valid = got > 0 ? static_cast<size_t>(got) : 0;
                         std::memset(dst + valid, 0, chunk - valid);
+                        m_File.clear();
                     }
-                } else {
-                    // BlockZero or NotPresent: sparse zeros
+                } else if (state == VhdxBlockNotPresent || state == VhdxBlockUndefined ||
+                           state == VhdxBlockZero || state == VhdxBlockUnmapped) {
+                    // Sparse / unallocated / zero block
                     std::memset(dst, 0, chunk);
+                } else {
+                    return false;
                 }
             }
 
@@ -988,11 +1535,95 @@ public:
         return true;
     }
 
+    bool WriteBytes(uint64_t byteOffset, size_t length, const void* inBuffer) override {
+        if (!m_File.is_open() || !m_ReadWrite || inBuffer == nullptr) return false;
+        if (byteOffset >= m_VirtualSize) return false;
+        if (length == 0) return true;
+        if (length > (m_VirtualSize - byteOffset)) return false;
+
+        const uint8_t* src = static_cast<const uint8_t*>(inBuffer);
+        size_t remaining = length;
+        uint64_t currentOffset = byteOffset;
+
+        while (remaining > 0) {
+            const uint64_t blockIdx = currentOffset / m_BlockSize;
+            const uint32_t inBlockOffset = static_cast<uint32_t>(currentOffset % m_BlockSize);
+            const size_t chunk = std::min<size_t>(remaining, static_cast<size_t>(m_BlockSize - inBlockOffset));
+
+            uint64_t batEntryIndex = blockIdx;
+            if (m_ChunkRatio > 0) {
+                if (!detail::SafeAdd(blockIdx, blockIdx / m_ChunkRatio, batEntryIndex)) {
+                    return false;
+                }
+            }
+            if (batEntryIndex >= m_Bat.size()) {
+                return false;
+            }
+
+            uint64_t batEntry = m_Bat[static_cast<size_t>(batEntryIndex)];
+            uint32_t state = static_cast<uint32_t>(batEntry & 0x7ULL);
+
+            // Allocate a new 1 MiB-aligned payload block on demand when writing to a sparse block
+            if (state != VhdxBlockFullyPresent && state != VhdxBlockPartiallyPresent) {
+                uint64_t newBlockOff = 0;
+                uint64_t newEndOff = 0;
+                if (!detail::AlignUp(std::max<uint64_t>(m_BackingFileSize, 1048576ULL), 1048576ULL, newBlockOff) ||
+                    !detail::SafeAdd(newBlockOff, m_BlockSize, newEndOff) ||
+                    !detail::FitsStreamOff(newEndOff)) {
+                    return false;
+                }
+                const uint64_t fileMb = newBlockOff / 1048576ULL;
+                if (fileMb == 0 || fileMb >= (1ULL << 44)) {
+                    return false;
+                }
+
+                if (!detail::WriteZeroRegion(m_File, newBlockOff, m_BlockSize)) {
+                    return false;
+                }
+                batEntry = (fileMb << 20) | static_cast<uint64_t>(VhdxBlockFullyPresent);
+                if (!detail::WriteExactAt(m_File, m_BatOffset + batEntryIndex * sizeof(uint64_t), &batEntry, sizeof(batEntry))) {
+                    return false;
+                }
+                m_Bat[static_cast<size_t>(batEntryIndex)] = batEntry;
+                m_BackingFileSize = newEndOff;
+                state = VhdxBlockFullyPresent;
+            }
+
+            const uint64_t fileOffsetMB = batEntry >> 20;
+            uint64_t blockBase = 0;
+            uint64_t writeOff = 0;
+            uint64_t writeEnd = 0;
+            if (fileOffsetMB == 0 ||
+                !detail::SafeMul(fileOffsetMB, 1048576ULL, blockBase) ||
+                !detail::SafeAdd(blockBase, inBlockOffset, writeOff) ||
+                !detail::SafeAdd(writeOff, chunk, writeEnd) ||
+                writeEnd > m_BackingFileSize ||
+                !detail::FitsStreamOff(writeEnd)) {
+                return false;
+            }
+
+            if (!detail::WriteExactAt(m_File, writeOff, src, chunk)) {
+                return false;
+            }
+
+            src += chunk;
+            currentOffset += chunk;
+            remaining -= chunk;
+        }
+
+        m_File.flush();
+        return static_cast<bool>(m_File);
+    }
+
 private:
-    explicit VhdxDisk(std::filesystem::path path) : m_Path(std::move(path)) {}
+    VhdxDisk(std::filesystem::path path, bool readWrite)
+        : m_Path(std::move(path)), m_ReadWrite(readWrite) {}
 
     bool Initialize(std::string* outError) {
-        m_File.open(m_Path, std::ios::binary);
+        const std::ios::openmode mode = m_ReadWrite
+            ? (std::ios::binary | std::ios::in | std::ios::out)
+            : (std::ios::binary | std::ios::in);
+        m_File.open(m_Path, mode);
         if (!m_File.is_open()) {
             if (outError) *outError = "Failed to open file: " + m_Path.string();
             return false;
@@ -1003,6 +1634,7 @@ private:
             if (outError) *outError = "File too small to be a valid VHDX";
             return false;
         }
+        m_BackingFileSize = fileSize;
 
         // 1. Verify VHDX File Identifier at offset 0
         VhdxFileIdentifier ident{};
@@ -1034,17 +1666,37 @@ private:
             }
         }
 
+        // Verify VHDX Region Table Castagnoli CRC32C when checksum field is populated
+        uint32_t storedRegCsum = 0;
+        std::memcpy(&storedRegCsum, regionBuf.data() + 4, sizeof(storedRegCsum));
+        if (storedRegCsum != 0U) {
+            m_RegionChecksumPresent = true;
+            if (regRead == 65536 && regionBuf.size() == 65536) {
+                static constexpr uint8_t kZero4[4]{0, 0, 0, 0};
+                uint32_t crc = titanhub::ComputeCrc32cRaw(regionBuf.data(), 4U, 0xFFFFFFFFU);
+                crc = titanhub::ComputeCrc32cRaw(kZero4, 4U, crc);
+                crc = titanhub::ComputeCrc32cRaw(regionBuf.data() + 8U, 65536U - 8U, crc);
+                const uint32_t calcRegCsum = ~crc;
+                m_RegionChecksumValid = (calcRegCsum == storedRegCsum);
+            } else {
+                m_RegionChecksumValid = false;
+            }
+        }
+
         uint32_t regEntryCount = 0;
         std::memcpy(&regEntryCount, regionBuf.data() + 8, sizeof(regEntryCount));
         const uint32_t maxRegEntries = static_cast<uint32_t>((static_cast<size_t>(regRead) - 16) / sizeof(VhdxRegionEntry));
-        const uint32_t safeRegEntries = std::min<uint32_t>({regEntryCount, maxRegEntries, 2047U});
+        if (regEntryCount == 0U || regEntryCount > 2047U || regEntryCount > maxRegEntries) {
+            if (outError) *outError = "Invalid VHDX region table entry count";
+            return false;
+        }
 
         uint64_t batOffset = 0;
         uint32_t batLength = 0;
         uint64_t metaOffset = 0;
         uint32_t metaLength = 0;
 
-        for (uint32_t i = 0; i < safeRegEntries; ++i) {
+        for (uint32_t i = 0; i < regEntryCount; ++i) {
             VhdxRegionEntry entry{};
             std::memcpy(&entry, regionBuf.data() + 16 + static_cast<size_t>(i) * sizeof(VhdxRegionEntry), sizeof(entry));
             if (std::memcmp(entry.guid, VHDX_BAT_GUID, 16) == 0) {
@@ -1068,11 +1720,13 @@ private:
             if (outError) *outError = "Invalid or out-of-bounds VHDX metadata region";
             return false;
         }
-        if (batLength == 0 || batLength > MAX_VHDX_BAT_LENGTH ||
+        if (batLength < sizeof(uint64_t) || (batLength % sizeof(uint64_t)) != 0 ||
+            batLength > MAX_VHDX_BAT_LENGTH ||
             batOffset > fileSize || static_cast<uint64_t>(batLength) > fileSize - batOffset) {
             if (outError) *outError = "Invalid or out-of-bounds VHDX BAT region";
             return false;
         }
+        m_BatOffset = batOffset;
 
         // 3. Parse Metadata Region to get Disk Size, Logical Sector Size, and Block Size
         std::vector<uint8_t> metaBuf(metaLength, 0);
@@ -1101,6 +1755,7 @@ private:
         m_VirtualSize = 0;
         m_BlockSize = 0;
         m_LogicalSectorSize = 512;
+        uint32_t fileParamBits = 0;
 
         for (uint16_t m = 0; m < metaHeader.entryCount; ++m) {
             VhdxMetadataEntry item{};
@@ -1121,15 +1776,24 @@ private:
                 std::memcpy(&m_LogicalSectorSize, pData, sizeof(m_LogicalSectorSize));
             } else if (std::memcmp(item.itemId, VHDX_META_FILE_PARAMS_GUID, 16) == 0 && item.length >= 8) {
                 std::memcpy(&m_BlockSize, pData, sizeof(m_BlockSize));
+                std::memcpy(&fileParamBits, pData + 4, sizeof(fileParamBits));
             }
         }
 
-        if (m_VirtualSize == 0) {
-            if (outError) *outError = "Failed to extract VHDX virtual disk size from metadata";
+        if ((fileParamBits & 2U) != 0U) {
+            if (outError) *outError = "Differencing VHDX parent chain is not supported standalone";
+            return false;
+        }
+        if (m_VirtualSize == 0 || !detail::FitsStreamOff(m_VirtualSize)) {
+            if (outError) *outError = "Invalid VHDX virtual disk size";
             return false;
         }
         if (m_LogicalSectorSize != 512 && m_LogicalSectorSize != 4096) {
             if (outError) *outError = "Invalid VHDX logical sector size (must be 512 or 4096)";
+            return false;
+        }
+        if ((m_VirtualSize % m_LogicalSectorSize) != 0ULL) {
+            if (outError) *outError = "VHDX virtual disk size is not aligned to logical sector size";
             return false;
         }
         if (m_BlockSize < m_LogicalSectorSize || m_BlockSize > (256U * 1024U * 1024U) || !detail::IsPowerOfTwo(m_BlockSize)) {
@@ -1144,7 +1808,7 @@ private:
             return false;
         }
 
-        // 4. Load BAT (Block Allocation Table)
+        // 4. Load and validate BAT (Block Allocation Table)
         const size_t totalBatEntries = batLength / sizeof(uint64_t);
         const size_t batReadBytes = totalBatEntries * sizeof(uint64_t);
         m_Bat.resize(totalBatEntries);
@@ -1156,17 +1820,51 @@ private:
             return false;
         }
 
-        m_Format = VirtualDiskFormat::VhdxDynamic;
+        const uint64_t stride = m_ChunkRatio + 1ULL;
+        for (size_t idx = 0; idx < m_Bat.size(); ++idx) {
+            // Skip sector bitmap entries interspersed every ChunkRatio payload entries
+            if ((static_cast<uint64_t>(idx) % stride) == m_ChunkRatio) {
+                continue;
+            }
+            const uint64_t entry = m_Bat[idx];
+            const uint32_t state = static_cast<uint32_t>(entry & 0x7ULL);
+            if (state == 4U || state == 5U) {
+                if (outError) *outError = "Corrupted VHDX BAT entry (invalid reserved payload state)";
+                return false;
+            }
+            if (state == VhdxBlockFullyPresent || state == VhdxBlockPartiallyPresent) {
+                const uint64_t fileOffsetMB = entry >> 20;
+                uint64_t blockOff = 0;
+                uint64_t blockEnd = 0;
+                if (fileOffsetMB == 0 ||
+                    !detail::SafeMul(fileOffsetMB, 1048576ULL, blockOff) ||
+                    !detail::SafeAdd(blockOff, m_BlockSize, blockEnd) ||
+                    blockEnd > fileSize ||
+                    !detail::FitsStreamOff(blockEnd)) {
+                    if (outError) *outError = "Corrupted VHDX BAT entry points outside backing file";
+                    return false;
+                }
+            }
+        }
+
+        m_Format = ((fileParamBits & 1U) != 0U)
+            ? VirtualDiskFormat::VhdxFixed
+            : VirtualDiskFormat::VhdxDynamic;
         return true;
     }
 
     std::filesystem::path m_Path;
-    std::ifstream         m_File;
+    std::fstream          m_File;
     VirtualDiskFormat     m_Format{VirtualDiskFormat::Unknown};
     uint64_t              m_VirtualSize{0};
+    uint64_t              m_BackingFileSize{0};
+    uint64_t              m_BatOffset{0};
     uint32_t              m_BlockSize{33554432};
     uint32_t              m_LogicalSectorSize{512};
     uint64_t              m_ChunkRatio{0};
+    bool                  m_ReadWrite{false};
+    bool                  m_RegionChecksumPresent{false};
+    bool                  m_RegionChecksumValid{true};
     std::vector<uint64_t> m_Bat;
 };
 
@@ -1175,8 +1873,10 @@ private:
 // ============================================================================
 class VdiDisk final : public IVirtualDisk {
 public:
-    static std::unique_ptr<VdiDisk> Open(const std::filesystem::path& path, std::string* outError = nullptr) {
-        auto disk = std::unique_ptr<VdiDisk>(new VdiDisk(path));
+    static std::unique_ptr<VdiDisk> Open(const std::filesystem::path& path,
+                                         std::string* outError = nullptr,
+                                         bool readWrite = false) {
+        auto disk = std::unique_ptr<VdiDisk>(new VdiDisk(path, readWrite));
         if (!disk->Initialize(outError)) return nullptr;
         return disk;
     }
@@ -1185,9 +1885,22 @@ public:
     uint64_t GetVirtualSize() const noexcept override { return m_VirtualSize; }
     uint32_t GetSectorSize() const noexcept override { return m_SectorSize; }
     const std::filesystem::path& GetPath() const noexcept override { return m_Path; }
+    bool IsReadWrite() const noexcept override { return m_ReadWrite; }
 
     void Close() noexcept override {
-        if (m_File.is_open()) m_File.close();
+        if (m_File.is_open()) {
+            if (m_ReadWrite) {
+                m_File.flush();
+            }
+            m_File.close();
+        }
+    }
+
+    bool Flush() override {
+        if (!m_File.is_open()) return false;
+        if (!m_ReadWrite) return true;
+        m_File.flush();
+        return static_cast<bool>(m_File);
     }
 
     bool ReadBytes(uint64_t byteOffset, size_t length, void* outBuffer) override {
@@ -1217,15 +1930,27 @@ public:
                 m_Bat[static_cast<size_t>(blockIdx)] == 0xFFFFFFFEU) {
                 std::memset(dst, 0, chunk);
             } else {
-                const uint64_t blockFileOffset = static_cast<uint64_t>(m_OffsetData) +
-                    (static_cast<uint64_t>(m_Bat[static_cast<size_t>(blockIdx)]) * blockStride) + inBlockOffset;
+                uint64_t relOff = 0;
+                uint64_t blockBase = 0;
+                uint64_t blockFileOffset = 0;
+                uint64_t readEnd = 0;
+                if (!detail::SafeMul(m_Bat[static_cast<size_t>(blockIdx)], blockStride, relOff) ||
+                    !detail::SafeAdd(m_OffsetData, relOff, blockBase) ||
+                    !detail::SafeAdd(blockBase, inBlockOffset, blockFileOffset) ||
+                    !detail::SafeAdd(blockFileOffset, chunk, readEnd) ||
+                    readEnd > m_BackingFileSize ||
+                    !detail::FitsStreamOff(readEnd)) {
+                    return false;
+                }
                 m_File.clear();
                 m_File.seekg(static_cast<std::streamoff>(blockFileOffset), std::ios::beg);
+                if (!m_File) return false;
                 m_File.read(reinterpret_cast<char*>(dst), static_cast<std::streamsize>(chunk));
                 const std::streamsize got = m_File.gcount();
                 if (got < static_cast<std::streamsize>(chunk)) {
                     const size_t valid = got > 0 ? static_cast<size_t>(got) : 0;
                     std::memset(dst + valid, 0, chunk - valid);
+                    m_File.clear();
                 }
             }
 
@@ -1237,11 +1962,96 @@ public:
         return true;
     }
 
+    bool WriteBytes(uint64_t byteOffset, size_t length, const void* inBuffer) override {
+        if (!m_File.is_open() || !m_ReadWrite || inBuffer == nullptr) return false;
+        if (byteOffset >= m_VirtualSize) return false;
+        if (length == 0) return true;
+        if (length > (m_VirtualSize - byteOffset)) return false;
+
+        const uint8_t* src = static_cast<const uint8_t*>(inBuffer);
+        size_t remaining = length;
+        uint64_t currentOffset = byteOffset;
+        const uint64_t blockStride = static_cast<uint64_t>(m_BlockSize) + static_cast<uint64_t>(m_BlockExtra);
+
+        while (remaining > 0) {
+            const uint64_t blockIdx = currentOffset / m_BlockSize;
+            const uint32_t inBlockOffset = static_cast<uint32_t>(currentOffset % m_BlockSize);
+            const size_t chunk = std::min<size_t>(remaining, static_cast<size_t>(m_BlockSize - inBlockOffset));
+
+            if (blockIdx >= m_Bat.size()) {
+                return false;
+            }
+
+            // Allocate a new physical block on demand when writing to an unallocated VDI block
+            if (m_Bat[static_cast<size_t>(blockIdx)] == 0xFFFFFFFFU ||
+                m_Bat[static_cast<size_t>(blockIdx)] == 0xFFFFFFFEU) {
+                if (m_AllocatedBlocks >= 0xFFFFFFFEU) {
+                    return false;
+                }
+                const uint32_t physIdx = m_AllocatedBlocks;
+                uint64_t relOff = 0;
+                uint64_t physOff = 0;
+                uint64_t physEnd = 0;
+                if (!detail::SafeMul(physIdx, blockStride, relOff) ||
+                    !detail::SafeAdd(m_OffsetData, relOff, physOff) ||
+                    !detail::SafeAdd(physOff, blockStride, physEnd) ||
+                    !detail::FitsStreamOff(physEnd)) {
+                    return false;
+                }
+
+                if (!detail::WriteZeroRegion(m_File, physOff, blockStride)) {
+                    return false;
+                }
+                if (!detail::WriteExactAt(m_File, static_cast<uint64_t>(m_OffsetBlocks) + blockIdx * 4ULL,
+                                          &physIdx, sizeof(physIdx))) {
+                    return false;
+                }
+
+                const uint32_t nextAlloc = m_AllocatedBlocks + 1U;
+                if (!detail::WriteExactAt(m_File, offsetof(VdiHeader, allocatedBlocks), &nextAlloc, sizeof(nextAlloc))) {
+                    return false;
+                }
+
+                m_Bat[static_cast<size_t>(blockIdx)] = physIdx;
+                m_AllocatedBlocks = nextAlloc;
+                m_BackingFileSize = std::max(m_BackingFileSize, physEnd);
+            }
+
+            uint64_t relOff = 0;
+            uint64_t blockBase = 0;
+            uint64_t writeOff = 0;
+            uint64_t writeEnd = 0;
+            if (!detail::SafeMul(m_Bat[static_cast<size_t>(blockIdx)], blockStride, relOff) ||
+                !detail::SafeAdd(m_OffsetData, relOff, blockBase) ||
+                !detail::SafeAdd(blockBase, inBlockOffset, writeOff) ||
+                !detail::SafeAdd(writeOff, chunk, writeEnd) ||
+                writeEnd > m_BackingFileSize ||
+                !detail::FitsStreamOff(writeEnd)) {
+                return false;
+            }
+
+            if (!detail::WriteExactAt(m_File, writeOff, src, chunk)) {
+                return false;
+            }
+
+            src += chunk;
+            currentOffset += chunk;
+            remaining -= chunk;
+        }
+
+        m_File.flush();
+        return static_cast<bool>(m_File);
+    }
+
 private:
-    explicit VdiDisk(std::filesystem::path path) : m_Path(std::move(path)) {}
+    VdiDisk(std::filesystem::path path, bool readWrite)
+        : m_Path(std::move(path)), m_ReadWrite(readWrite) {}
 
     bool Initialize(std::string* outError) {
-        m_File.open(m_Path, std::ios::binary);
+        const std::ios::openmode mode = m_ReadWrite
+            ? (std::ios::binary | std::ios::in | std::ios::out)
+            : (std::ios::binary | std::ios::in);
+        m_File.open(m_Path, mode);
         if (!m_File.is_open()) {
             if (outError) *outError = "Failed to open VDI file: " + m_Path.string();
             return false;
@@ -1252,6 +2062,7 @@ private:
             if (outError) *outError = "File too small to be a valid VDI";
             return false;
         }
+        m_BackingFileSize = fileSize;
 
         VdiHeader hdr{};
         m_File.clear();
@@ -1263,11 +2074,17 @@ private:
             return false;
         }
 
+        if (hdr.imageType != static_cast<uint32_t>(VdiImageType::NormalDynamic) &&
+            hdr.imageType != static_cast<uint32_t>(VdiImageType::NormalFixed)) {
+            if (outError) *outError = "Unsupported or invalid VDI imageType";
+            return false;
+        }
         if (hdr.sectorSize < 512 || hdr.sectorSize > 65536 || !detail::IsPowerOfTwo(hdr.sectorSize)) {
             if (outError) *outError = "Invalid VDI sector size (must be power of 2 in 512..65536)";
             return false;
         }
-        if (hdr.blockSize < hdr.sectorSize || hdr.blockSize > (256U * 1024U * 1024U)) {
+        if (hdr.blockSize < hdr.sectorSize || hdr.blockSize > (256U * 1024U * 1024U) ||
+            (hdr.blockSize % hdr.sectorSize) != 0U) {
             if (outError) *outError = "Invalid VDI block size";
             return false;
         }
@@ -1275,16 +2092,18 @@ private:
             if (outError) *outError = "Invalid VDI blockExtraData size";
             return false;
         }
-        if (hdr.diskSize == 0) {
-            if (outError) *outError = "Invalid VDI virtual disk size (0)";
+        if (hdr.diskSize == 0 || !detail::FitsStreamOff(hdr.diskSize)) {
+            if (outError) *outError = "Invalid VDI virtual disk size";
             return false;
         }
 
         m_VirtualSize = hdr.diskSize;
         m_BlockSize = hdr.blockSize;
         m_BlockExtra = hdr.blockExtraData;
+        m_OffsetBlocks = hdr.offsetBlocks;
         m_OffsetData = hdr.offsetData;
         m_SectorSize = hdr.sectorSize;
+        m_AllocatedBlocks = hdr.allocatedBlocks;
 
         if (hdr.imageType == static_cast<uint32_t>(VdiImageType::NormalFixed)) {
             m_Format = VirtualDiskFormat::VdiFixed;
@@ -1294,39 +2113,77 @@ private:
 
         constexpr uint32_t MAX_VDI_BLOCKS = 16U * 1024U * 1024U; // 64 MiB max BAT
         const uint32_t totalBlocks = hdr.totalBlocks;
-        if (totalBlocks > MAX_VDI_BLOCKS) {
-            if (outError) *outError = "VDI totalBlocks exceeds safety limit";
+        const uint64_t minBlocks = (hdr.diskSize / hdr.blockSize) + ((hdr.diskSize % hdr.blockSize) != 0ULL ? 1ULL : 0ULL);
+        if (totalBlocks == 0 || totalBlocks > MAX_VDI_BLOCKS || static_cast<uint64_t>(totalBlocks) < minBlocks) {
+            if (outError) *outError = "Invalid VDI totalBlocks count";
             return false;
         }
 
-        if (totalBlocks > 0) {
-            const uint64_t batBytes = static_cast<uint64_t>(totalBlocks) * sizeof(uint32_t);
-            if (hdr.offsetBlocks == 0 || static_cast<uint64_t>(hdr.offsetBlocks) > fileSize ||
-                batBytes > fileSize - hdr.offsetBlocks) {
-                if (outError) *outError = "Corrupted VDI block allocation table bounds";
+        const uint64_t batBytes = static_cast<uint64_t>(totalBlocks) * sizeof(uint32_t);
+        if (hdr.offsetBlocks < sizeof(VdiHeader) ||
+            static_cast<uint64_t>(hdr.offsetBlocks) > fileSize ||
+            batBytes > fileSize - hdr.offsetBlocks) {
+            if (outError) *outError = "Corrupted VDI block allocation table bounds";
+            return false;
+        }
+        if (hdr.offsetData < sizeof(VdiHeader) ||
+            static_cast<uint64_t>(hdr.offsetData) < static_cast<uint64_t>(hdr.offsetBlocks) + batBytes) {
+            if (outError) *outError = "Corrupted VDI offsetData overlaps header or BAT";
+            return false;
+        }
+
+        m_Bat.resize(totalBlocks);
+        m_File.clear();
+        m_File.seekg(static_cast<std::streamoff>(hdr.offsetBlocks), std::ios::beg);
+        m_File.read(reinterpret_cast<char*>(m_Bat.data()), static_cast<std::streamsize>(batBytes));
+        if (m_File.gcount() != static_cast<std::streamsize>(batBytes)) {
+            if (outError) *outError = "Truncated VDI block allocation table";
+            return false;
+        }
+
+        // Validate all allocated BAT entries against backing file bounds and 64-bit overflow
+        const uint64_t blockStride = static_cast<uint64_t>(m_BlockSize) + static_cast<uint64_t>(m_BlockExtra);
+        uint32_t maxUsedSlot = 0;
+        bool hasAllocated = false;
+        for (uint32_t entry : m_Bat) {
+            if (entry == 0xFFFFFFFFU || entry == 0xFFFFFFFEU) {
+                continue;
+            }
+            uint64_t relOff = 0;
+            uint64_t blockBase = 0;
+            uint64_t blockEnd = 0;
+            if (!detail::SafeMul(entry, blockStride, relOff) ||
+                !detail::SafeAdd(m_OffsetData, relOff, blockBase) ||
+                !detail::SafeAdd(blockBase, m_BlockSize, blockEnd) ||
+                blockEnd > fileSize ||
+                !detail::FitsStreamOff(blockEnd)) {
+                if (outError) *outError = "Corrupted VDI BAT entry points outside backing file";
                 return false;
             }
-            m_Bat.resize(totalBlocks);
-            m_File.clear();
-            m_File.seekg(static_cast<std::streamoff>(hdr.offsetBlocks), std::ios::beg);
-            m_File.read(reinterpret_cast<char*>(m_Bat.data()), static_cast<std::streamsize>(batBytes));
-            if (m_File.gcount() != static_cast<std::streamsize>(batBytes)) {
-                if (outError) *outError = "Truncated VDI block allocation table";
-                return false;
+            if (!hasAllocated || entry > maxUsedSlot) {
+                maxUsedSlot = entry;
+                hasAllocated = true;
             }
+        }
+        if (hasAllocated && m_AllocatedBlocks <= maxUsedSlot) {
+            m_AllocatedBlocks = maxUsedSlot + 1U;
         }
 
         return true;
     }
 
     std::filesystem::path m_Path;
-    std::ifstream         m_File;
+    std::fstream          m_File;
     VirtualDiskFormat     m_Format{VirtualDiskFormat::VdiDynamic};
     uint64_t              m_VirtualSize{0};
+    uint64_t              m_BackingFileSize{0};
     uint32_t              m_BlockSize{1048576};
     uint32_t              m_BlockExtra{0};
+    uint32_t              m_OffsetBlocks{512};
     uint32_t              m_OffsetData{0};
     uint32_t              m_SectorSize{512};
+    uint32_t              m_AllocatedBlocks{0};
+    bool                  m_ReadWrite{false};
     std::vector<uint32_t> m_Bat;
 };
 
@@ -1335,8 +2192,10 @@ private:
 // ============================================================================
 class VmdkDisk final : public IVirtualDisk {
 public:
-    static std::unique_ptr<VmdkDisk> Open(const std::filesystem::path& path, std::string* outError = nullptr) {
-        auto disk = std::unique_ptr<VmdkDisk>(new VmdkDisk(path));
+    static std::unique_ptr<VmdkDisk> Open(const std::filesystem::path& path,
+                                          std::string* outError = nullptr,
+                                          bool readWrite = false) {
+        auto disk = std::unique_ptr<VmdkDisk>(new VmdkDisk(path, readWrite));
         if (!disk->Initialize(outError)) return nullptr;
         return disk;
     }
@@ -1345,9 +2204,22 @@ public:
     uint64_t GetVirtualSize() const noexcept override { return m_VirtualSize; }
     uint32_t GetSectorSize() const noexcept override { return 512; }
     const std::filesystem::path& GetPath() const noexcept override { return m_Path; }
+    bool IsReadWrite() const noexcept override { return m_ReadWrite; }
 
     void Close() noexcept override {
-        if (m_File.is_open()) m_File.close();
+        if (m_File.is_open()) {
+            if (m_ReadWrite) {
+                m_File.flush();
+            }
+            m_File.close();
+        }
+    }
+
+    bool Flush() override {
+        if (!m_File.is_open()) return false;
+        if (!m_ReadWrite) return true;
+        m_File.flush();
+        return static_cast<bool>(m_File);
     }
 
     bool ReadBytes(uint64_t byteOffset, size_t length, void* outBuffer) override {
@@ -1367,6 +2239,7 @@ public:
         }
 
         const uint64_t grainBytes = m_GrainSizeSectors * 512ULL;
+        const size_t gtBytes = static_cast<size_t>(m_NumGTEsPerGT) * sizeof(uint32_t);
         while (remaining > 0) {
             const uint64_t grainIdx = currentOffset / grainBytes;
             const uint64_t inGrainOffset = currentOffset % grainBytes;
@@ -1378,18 +2251,24 @@ public:
             uint32_t grainSector = 0;
             if (gdIdx < m_Gd.size() && m_Gd[static_cast<size_t>(gdIdx)] != 0) {
                 const uint64_t gtOffset = static_cast<uint64_t>(m_Gd[static_cast<size_t>(gdIdx)]) * 512ULL;
+                if (gtOffset < 512ULL || gtOffset > m_BackingFileSize ||
+                    gtBytes > (m_BackingFileSize - gtOffset) ||
+                    !detail::FitsStreamOff(gtOffset + gtBytes)) {
+                    return false;
+                }
                 if (m_CachedGtOffset != gtOffset) {
-                    const size_t gtBytes = static_cast<size_t>(m_NumGTEsPerGT) * sizeof(uint32_t);
                     m_CachedGt.assign(m_NumGTEsPerGT, 0);
                     m_File.clear();
                     m_File.seekg(static_cast<std::streamoff>(gtOffset), std::ios::beg);
+                    if (!m_File) return false;
                     m_File.read(reinterpret_cast<char*>(m_CachedGt.data()), static_cast<std::streamsize>(gtBytes));
-                    if (m_File.gcount() == static_cast<std::streamsize>(gtBytes)) {
-                        m_CachedGtOffset = gtOffset;
-                    } else {
+                    if (m_File.gcount() != static_cast<std::streamsize>(gtBytes)) {
                         m_CachedGt.clear();
                         m_CachedGtOffset = std::numeric_limits<uint64_t>::max();
+                        m_File.clear();
+                        return false;
                     }
+                    m_CachedGtOffset = gtOffset;
                 }
                 if (gtIdx < m_CachedGt.size()) {
                     grainSector = m_CachedGt[static_cast<size_t>(gtIdx)];
@@ -1399,14 +2278,26 @@ public:
             if (grainSector == 0) {
                 std::memset(dst, 0, chunk);
             } else {
-                const uint64_t grainFileOffset = (static_cast<uint64_t>(grainSector) * 512ULL) + inGrainOffset;
+                const uint64_t grainBase = static_cast<uint64_t>(grainSector) * 512ULL;
+                uint64_t grainFileOffset = 0;
+                uint64_t readEnd = 0;
+                if (grainBase < 512ULL ||
+                    grainBase > m_BackingFileSize ||
+                    grainBytes > (m_BackingFileSize - grainBase) ||
+                    !detail::SafeAdd(grainBase, inGrainOffset, grainFileOffset) ||
+                    !detail::SafeAdd(grainFileOffset, chunk, readEnd) ||
+                    !detail::FitsStreamOff(readEnd)) {
+                    return false;
+                }
                 m_File.clear();
                 m_File.seekg(static_cast<std::streamoff>(grainFileOffset), std::ios::beg);
+                if (!m_File) return false;
                 m_File.read(reinterpret_cast<char*>(dst), static_cast<std::streamsize>(chunk));
                 const std::streamsize got = m_File.gcount();
                 if (got < static_cast<std::streamsize>(chunk)) {
                     const size_t valid = got > 0 ? static_cast<size_t>(got) : 0;
                     std::memset(dst + valid, 0, chunk - valid);
+                    m_File.clear();
                 }
             }
 
@@ -1418,11 +2309,135 @@ public:
         return true;
     }
 
+    bool WriteBytes(uint64_t byteOffset, size_t length, const void* inBuffer) override {
+        if (!m_File.is_open() || !m_ReadWrite || inBuffer == nullptr) return false;
+        if (byteOffset >= m_VirtualSize) return false;
+        if (length == 0) return true;
+        if (length > (m_VirtualSize - byteOffset)) return false;
+
+        const uint8_t* src = static_cast<const uint8_t*>(inBuffer);
+        size_t remaining = length;
+        uint64_t currentOffset = byteOffset;
+        const uint64_t grainBytes = m_GrainSizeSectors * 512ULL;
+        const size_t gtBytes = static_cast<size_t>(m_NumGTEsPerGT) * sizeof(uint32_t);
+        uint64_t gtPaddedBytes = 0;
+        if (!detail::AlignUp(gtBytes, 512ULL, gtPaddedBytes)) {
+            return false;
+        }
+
+        while (remaining > 0) {
+            const uint64_t grainIdx = currentOffset / grainBytes;
+            const uint64_t inGrainOffset = currentOffset % grainBytes;
+            const size_t chunk = static_cast<size_t>(std::min<uint64_t>(remaining, grainBytes - inGrainOffset));
+
+            const uint64_t gdIdx = grainIdx / m_NumGTEsPerGT;
+            const uint64_t gtIdx = grainIdx % m_NumGTEsPerGT;
+            if (gdIdx >= m_Gd.size()) {
+                return false;
+            }
+
+            // Allocate a Grain Table on demand if GD slot is unallocated
+            if (m_Gd[static_cast<size_t>(gdIdx)] == 0U) {
+                uint64_t newGtOffset = 0;
+                uint64_t newGtEnd = 0;
+                if (!detail::AlignUp(std::max<uint64_t>(m_BackingFileSize, 512ULL), 512ULL, newGtOffset) ||
+                    (newGtOffset / 512ULL) > 0xFFFFFFFFULL ||
+                    !detail::SafeAdd(newGtOffset, gtPaddedBytes, newGtEnd) ||
+                    !detail::FitsStreamOff(newGtEnd)) {
+                    return false;
+                }
+                if (!detail::WriteZeroRegion(m_File, newGtOffset, gtPaddedBytes)) {
+                    return false;
+                }
+                const uint32_t gtSec = static_cast<uint32_t>(newGtOffset / 512ULL);
+                if (!detail::WriteExactAt(m_File, m_GdByteOffset + gdIdx * sizeof(uint32_t), &gtSec, sizeof(gtSec))) {
+                    return false;
+                }
+                if (m_RgdByteOffset >= 512ULL && m_RgdByteOffset + (gdIdx + 1ULL) * sizeof(uint32_t) <= m_BackingFileSize) {
+                    (void)detail::WriteExactAt(m_File, m_RgdByteOffset + gdIdx * sizeof(uint32_t), &gtSec, sizeof(gtSec));
+                }
+
+                m_Gd[static_cast<size_t>(gdIdx)] = gtSec;
+                m_BackingFileSize = newGtEnd;
+                m_CachedGt.assign(m_NumGTEsPerGT, 0);
+                m_CachedGtOffset = newGtOffset;
+            }
+
+            const uint64_t gtOffset = static_cast<uint64_t>(m_Gd[static_cast<size_t>(gdIdx)]) * 512ULL;
+            if (m_CachedGtOffset != gtOffset) {
+                if (gtOffset < 512ULL || gtOffset > m_BackingFileSize || gtBytes > (m_BackingFileSize - gtOffset)) {
+                    return false;
+                }
+                m_CachedGt.assign(m_NumGTEsPerGT, 0);
+                m_File.clear();
+                m_File.seekg(static_cast<std::streamoff>(gtOffset), std::ios::beg);
+                if (!m_File) return false;
+                m_File.read(reinterpret_cast<char*>(m_CachedGt.data()), static_cast<std::streamsize>(gtBytes));
+                if (m_File.gcount() != static_cast<std::streamsize>(gtBytes)) {
+                    m_CachedGt.clear();
+                    m_CachedGtOffset = std::numeric_limits<uint64_t>::max();
+                    m_File.clear();
+                    return false;
+                }
+                m_CachedGtOffset = gtOffset;
+            }
+
+            uint32_t grainSector = m_CachedGt[static_cast<size_t>(gtIdx)];
+            // Allocate a Data Grain on demand if GTE is 0
+            if (grainSector == 0U) {
+                uint64_t newGrainOff = 0;
+                uint64_t newGrainEnd = 0;
+                if (!detail::AlignUp(std::max<uint64_t>(m_BackingFileSize, 512ULL), 512ULL, newGrainOff) ||
+                    (newGrainOff / 512ULL) > 0xFFFFFFFFULL ||
+                    !detail::SafeAdd(newGrainOff, grainBytes, newGrainEnd) ||
+                    !detail::FitsStreamOff(newGrainEnd)) {
+                    return false;
+                }
+                if (!detail::WriteZeroRegion(m_File, newGrainOff, grainBytes)) {
+                    return false;
+                }
+                grainSector = static_cast<uint32_t>(newGrainOff / 512ULL);
+                if (!detail::WriteExactAt(m_File, gtOffset + gtIdx * sizeof(uint32_t), &grainSector, sizeof(grainSector))) {
+                    return false;
+                }
+                m_CachedGt[static_cast<size_t>(gtIdx)] = grainSector;
+                m_BackingFileSize = newGrainEnd;
+            }
+
+            const uint64_t grainBase = static_cast<uint64_t>(grainSector) * 512ULL;
+            uint64_t writeOff = 0;
+            uint64_t writeEnd = 0;
+            if (grainBase < 512ULL ||
+                grainBase > m_BackingFileSize ||
+                grainBytes > (m_BackingFileSize - grainBase) ||
+                !detail::SafeAdd(grainBase, inGrainOffset, writeOff) ||
+                !detail::SafeAdd(writeOff, chunk, writeEnd) ||
+                !detail::FitsStreamOff(writeEnd)) {
+                return false;
+            }
+
+            if (!detail::WriteExactAt(m_File, writeOff, src, chunk)) {
+                return false;
+            }
+
+            src += chunk;
+            currentOffset += chunk;
+            remaining -= chunk;
+        }
+
+        m_File.flush();
+        return static_cast<bool>(m_File);
+    }
+
 private:
-    explicit VmdkDisk(std::filesystem::path path) : m_Path(std::move(path)) {}
+    VmdkDisk(std::filesystem::path path, bool readWrite)
+        : m_Path(std::move(path)), m_ReadWrite(readWrite) {}
 
     bool Initialize(std::string* outError) {
-        m_File.open(m_Path, std::ios::binary);
+        const std::ios::openmode mode = m_ReadWrite
+            ? (std::ios::binary | std::ios::in | std::ios::out)
+            : (std::ios::binary | std::ios::in);
+        m_File.open(m_Path, mode);
         if (!m_File.is_open()) {
             if (outError) *outError = "Failed to open VMDK file: " + m_Path.string();
             return false;
@@ -1433,6 +2448,7 @@ private:
             if (outError) *outError = "File too small to be a valid VMDK sparse extent";
             return false;
         }
+        m_BackingFileSize = fileSize;
 
         VmdkSparseHeader hdr{};
         m_File.clear();
@@ -1444,7 +2460,17 @@ private:
             return false;
         }
 
-        if (hdr.capacity == 0 || hdr.capacity > (std::numeric_limits<uint64_t>::max() / 512ULL)) {
+        if (hdr.version == 0U || hdr.version > 3U) {
+            if (outError) *outError = "Unsupported VMDK sparse version (expected 1..3)";
+            return false;
+        }
+        if (hdr.compressAlgorithm != 0U) {
+            if (outError) *outError = "Compressed VMDK streamOptimized extents are not supported";
+            return false;
+        }
+
+        if (hdr.capacity == 0 || !detail::SafeMul(hdr.capacity, 512ULL, m_VirtualSize) ||
+            !detail::FitsStreamOff(m_VirtualSize)) {
             if (outError) *outError = "Invalid VMDK capacity (overflow or zero)";
             return false;
         }
@@ -1454,47 +2480,64 @@ private:
         constexpr uint64_t MAX_VMDK_GTS           = 4ULL * 1024ULL * 1024ULL; // 16 MiB max GD
 
         m_GrainSizeSectors = hdr.grainSize;
-        if (m_GrainSizeSectors == 0 || m_GrainSizeSectors > MAX_VMDK_GRAIN_SECTORS) {
-            if (outError) *outError = "Invalid VMDK grain size";
+        if (m_GrainSizeSectors == 0 || m_GrainSizeSectors > MAX_VMDK_GRAIN_SECTORS ||
+            !detail::IsPowerOfTwo(m_GrainSizeSectors)) {
+            if (outError) *outError = "Invalid VMDK grain size (must be power of 2)";
             return false;
         }
 
         m_NumGTEsPerGT = hdr.numGTEsPerGT;
-        if (m_NumGTEsPerGT == 0 || m_NumGTEsPerGT > MAX_VMDK_GTES_PER_GT) {
-            if (outError) *outError = "Invalid VMDK numGTEsPerGT";
+        if (m_NumGTEsPerGT == 0 || m_NumGTEsPerGT > MAX_VMDK_GTES_PER_GT ||
+            !detail::IsPowerOfTwo(m_NumGTEsPerGT)) {
+            if (outError) *outError = "Invalid VMDK numGTEsPerGT (must be power of 2)";
             return false;
         }
 
-        m_VirtualSize = hdr.capacity * 512ULL;
         m_Format = VirtualDiskFormat::VmdkSparse;
 
         const uint64_t totalGrains = (hdr.capacity / m_GrainSizeSectors) +
                                      ((hdr.capacity % m_GrainSizeSectors) != 0 ? 1ULL : 0ULL);
         const uint64_t totalGTs = (totalGrains / m_NumGTEsPerGT) +
                                   ((totalGrains % m_NumGTEsPerGT) != 0 ? 1ULL : 0ULL);
-        if (totalGTs > MAX_VMDK_GTS) {
+        if (totalGTs == 0 || totalGTs > MAX_VMDK_GTS) {
             if (outError) *outError = "VMDK grain directory exceeds safety limit";
             return false;
         }
 
-        if (hdr.gdOffset > 0 && totalGTs > 0) {
-            if (hdr.gdOffset > (std::numeric_limits<uint64_t>::max() / 512ULL)) {
-                if (outError) *outError = "Invalid VMDK grain directory offset";
-                return false;
-            }
-            const uint64_t gdByteOffset = hdr.gdOffset * 512ULL;
-            const uint64_t gdBytes = totalGTs * sizeof(uint32_t);
-            if (gdByteOffset > fileSize || gdBytes > fileSize - gdByteOffset) {
-                if (outError) *outError = "VMDK grain directory out of file bounds";
-                return false;
-            }
+        if (hdr.gdOffset == 0 || hdr.gdOffset == 0xFFFFFFFFFFFFFFFFULL ||
+            !detail::SafeMul(hdr.gdOffset, 512ULL, m_GdByteOffset)) {
+            if (outError) *outError = "Invalid VMDK grain directory offset";
+            return false;
+        }
+        const uint64_t gdBytes = totalGTs * sizeof(uint32_t);
+        if (m_GdByteOffset < 512ULL || m_GdByteOffset > fileSize || gdBytes > fileSize - m_GdByteOffset) {
+            if (outError) *outError = "VMDK grain directory out of file bounds";
+            return false;
+        }
 
-            m_Gd.resize(static_cast<size_t>(totalGTs));
-            m_File.clear();
-            m_File.seekg(static_cast<std::streamoff>(gdByteOffset), std::ios::beg);
-            m_File.read(reinterpret_cast<char*>(m_Gd.data()), static_cast<std::streamsize>(gdBytes));
-            if (m_File.gcount() != static_cast<std::streamsize>(gdBytes)) {
-                if (outError) *outError = "Truncated VMDK grain directory";
+        if (hdr.rgdOffset > 0 && hdr.rgdOffset < (std::numeric_limits<uint64_t>::max() / 512ULL)) {
+            const uint64_t rgdOff = hdr.rgdOffset * 512ULL;
+            if (rgdOff >= 512ULL && rgdOff <= fileSize && gdBytes <= (fileSize - rgdOff)) {
+                m_RgdByteOffset = rgdOff;
+            }
+        }
+
+        m_Gd.resize(static_cast<size_t>(totalGTs));
+        m_File.clear();
+        m_File.seekg(static_cast<std::streamoff>(m_GdByteOffset), std::ios::beg);
+        m_File.read(reinterpret_cast<char*>(m_Gd.data()), static_cast<std::streamsize>(gdBytes));
+        if (m_File.gcount() != static_cast<std::streamsize>(gdBytes)) {
+            if (outError) *outError = "Truncated VMDK grain directory";
+            return false;
+        }
+
+        // Validate all allocated Grain Directory entries against file bounds
+        const uint64_t gtBytes = static_cast<uint64_t>(m_NumGTEsPerGT) * sizeof(uint32_t);
+        for (uint32_t gtSec : m_Gd) {
+            if (gtSec == 0U) continue;
+            const uint64_t gtOff = static_cast<uint64_t>(gtSec) * 512ULL;
+            if (gtOff < 512ULL || gtOff > fileSize || gtBytes > (fileSize - gtOff)) {
+                if (outError) *outError = "Corrupted VMDK grain directory entry points outside backing file";
                 return false;
             }
         }
@@ -1503,11 +2546,15 @@ private:
     }
 
     std::filesystem::path m_Path;
-    std::ifstream         m_File;
+    std::fstream          m_File;
     VirtualDiskFormat     m_Format{VirtualDiskFormat::VmdkSparse};
     uint64_t              m_VirtualSize{0};
+    uint64_t              m_BackingFileSize{0};
+    uint64_t              m_GdByteOffset{0};
+    uint64_t              m_RgdByteOffset{0};
     uint64_t              m_GrainSizeSectors{128};
     uint32_t              m_NumGTEsPerGT{512};
+    bool                  m_ReadWrite{false};
     std::vector<uint32_t> m_Gd;
     std::vector<uint32_t> m_CachedGt;
     uint64_t              m_CachedGtOffset{std::numeric_limits<uint64_t>::max()};
@@ -1518,8 +2565,10 @@ private:
 // ============================================================================
 class Qcow2Disk final : public IVirtualDisk {
 public:
-    static std::unique_ptr<Qcow2Disk> Open(const std::filesystem::path& path, std::string* outError = nullptr) {
-        auto disk = std::unique_ptr<Qcow2Disk>(new Qcow2Disk(path));
+    static std::unique_ptr<Qcow2Disk> Open(const std::filesystem::path& path,
+                                           std::string* outError = nullptr,
+                                           bool readWrite = false) {
+        auto disk = std::unique_ptr<Qcow2Disk>(new Qcow2Disk(path, readWrite));
         if (!disk->Initialize(outError)) return nullptr;
         return disk;
     }
@@ -1528,9 +2577,22 @@ public:
     uint64_t GetVirtualSize() const noexcept override { return m_VirtualSize; }
     uint32_t GetSectorSize() const noexcept override { return 512; }
     const std::filesystem::path& GetPath() const noexcept override { return m_Path; }
+    bool IsReadWrite() const noexcept override { return m_ReadWrite; }
 
     void Close() noexcept override {
-        if (m_File.is_open()) m_File.close();
+        if (m_File.is_open()) {
+            if (m_ReadWrite) {
+                m_File.flush();
+            }
+            m_File.close();
+        }
+    }
+
+    bool Flush() override {
+        if (!m_File.is_open()) return false;
+        if (!m_ReadWrite) return true;
+        m_File.flush();
+        return static_cast<bool>(m_File);
     }
 
     bool ReadBytes(uint64_t byteOffset, size_t length, void* outBuffer) override {
@@ -1550,7 +2612,7 @@ public:
         }
 
         const uint64_t clusterSize = 1ULL << m_ClusterBits;
-        const uint64_t l2Entries = 1ULL << (m_ClusterBits - 3);
+        const uint64_t l2Entries = 1ULL << (m_ClusterBits - 3U);
 
         while (remaining > 0) {
             const uint64_t clusterIdx = currentOffset / clusterSize;
@@ -1565,26 +2627,41 @@ public:
                 // Mask off OFLAG_COPIED (bit 63), reserved bits 56-62, and low 9 bits
                 const uint64_t l2TableOffset = m_L1Table[static_cast<size_t>(l1Idx)] & QCOW2_L1_OFFSET_MASK;
                 if (l2TableOffset != 0) {
+                    if (l2TableOffset < clusterSize ||
+                        (l2TableOffset % clusterSize) != 0ULL ||
+                        l2TableOffset > m_BackingFileSize ||
+                        clusterSize > (m_BackingFileSize - l2TableOffset)) {
+                        return false;
+                    }
                     if (m_CachedL2Offset != l2TableOffset) {
                         const uint64_t l2Bytes = l2Entries * sizeof(uint64_t);
                         m_CachedL2.assign(static_cast<size_t>(l2Entries), 0);
                         m_File.clear();
                         m_File.seekg(static_cast<std::streamoff>(l2TableOffset), std::ios::beg);
+                        if (!m_File) return false;
                         m_File.read(reinterpret_cast<char*>(m_CachedL2.data()), static_cast<std::streamsize>(l2Bytes));
-                        if (m_File.gcount() == static_cast<std::streamsize>(l2Bytes)) {
-                            for (auto& entry : m_CachedL2) {
-                                entry = SwapBe64(entry);
-                            }
-                            m_CachedL2Offset = l2TableOffset;
-                        } else {
+                        if (m_File.gcount() != static_cast<std::streamsize>(l2Bytes)) {
                             m_CachedL2.clear();
                             m_CachedL2Offset = std::numeric_limits<uint64_t>::max();
+                            m_File.clear();
+                            return false;
                         }
+                        for (auto& entry : m_CachedL2) {
+                            entry = SwapBe64(entry);
+                        }
+                        m_CachedL2Offset = l2TableOffset;
                     }
                     if (l2Idx < m_CachedL2.size()) {
                         const uint64_t l2Entry = m_CachedL2[static_cast<size_t>(l2Idx)];
-                        // Standard uncompressed, non-zero cluster
-                        if ((l2Entry & QCOW2_OFLAG_ZERO) == 0 && (l2Entry & QCOW2_OFLAG_COMPRESSED) == 0) {
+                        if ((l2Entry & QCOW2_OFLAG_COMPRESSED) != 0ULL) {
+                            // Compressed clusters cannot be silently returned as zero
+                            return false;
+                        }
+                        if ((l2Entry & 0x3F000000000001FEULL) != 0ULL) {
+                            // Reserved bits set in standard L2 entry -> corrupt table
+                            return false;
+                        }
+                        if ((l2Entry & QCOW2_OFLAG_ZERO) == 0ULL) {
                             clusterOffset = l2Entry & QCOW2_L2_OFFSET_MASK;
                         }
                     }
@@ -1594,14 +2671,26 @@ public:
             if (clusterOffset == 0) {
                 std::memset(dst, 0, chunk);
             } else {
-                const uint64_t fileOffset = clusterOffset + inClusterOffset;
+                uint64_t fileOffset = 0;
+                uint64_t readEnd = 0;
+                if (clusterOffset < clusterSize ||
+                    (clusterOffset % clusterSize) != 0ULL ||
+                    clusterOffset > m_BackingFileSize ||
+                    clusterSize > (m_BackingFileSize - clusterOffset) ||
+                    !detail::SafeAdd(clusterOffset, inClusterOffset, fileOffset) ||
+                    !detail::SafeAdd(fileOffset, chunk, readEnd) ||
+                    !detail::FitsStreamOff(readEnd)) {
+                    return false;
+                }
                 m_File.clear();
                 m_File.seekg(static_cast<std::streamoff>(fileOffset), std::ios::beg);
+                if (!m_File) return false;
                 m_File.read(reinterpret_cast<char*>(dst), static_cast<std::streamsize>(chunk));
                 const std::streamsize got = m_File.gcount();
                 if (got < static_cast<std::streamsize>(chunk)) {
                     const size_t valid = got > 0 ? static_cast<size_t>(got) : 0;
                     std::memset(dst + valid, 0, chunk - valid);
+                    m_File.clear();
                 }
             }
 
@@ -1613,11 +2702,178 @@ public:
         return true;
     }
 
+    bool WriteBytes(uint64_t byteOffset, size_t length, const void* inBuffer) override {
+        if (!m_File.is_open() || !m_ReadWrite || inBuffer == nullptr) return false;
+        if (byteOffset >= m_VirtualSize) return false;
+        if (length == 0) return true;
+        if (length > (m_VirtualSize - byteOffset)) return false;
+
+        const uint8_t* src = static_cast<const uint8_t*>(inBuffer);
+        size_t remaining = length;
+        uint64_t currentOffset = byteOffset;
+        const uint64_t clusterSize = 1ULL << m_ClusterBits;
+        const uint64_t l2Entries = 1ULL << (m_ClusterBits - 3U);
+
+        while (remaining > 0) {
+            const uint64_t clusterIdx = currentOffset / clusterSize;
+            const uint32_t inClusterOffset = static_cast<uint32_t>(currentOffset % clusterSize);
+            const size_t chunk = std::min<size_t>(remaining, static_cast<size_t>(clusterSize - inClusterOffset));
+
+            const uint64_t l1Idx = clusterIdx / l2Entries;
+            const uint64_t l2Idx = clusterIdx % l2Entries;
+
+            // Grow L1 table if write reaches beyond current L1 entries
+            if (l1Idx >= m_L1Table.size()) {
+                constexpr uint64_t MAX_QCOW2_L1_ENTRIES = 16ULL * 1024ULL * 1024ULL;
+                const uint64_t newL1Size = l1Idx + 1ULL;
+                if (newL1Size > MAX_QCOW2_L1_ENTRIES) {
+                    return false;
+                }
+                const uint64_t newL1Bytes = newL1Size * sizeof(uint64_t);
+                uint64_t newL1AllocBytes = 0;
+                uint64_t newL1Offset = 0;
+                uint64_t newEnd = 0;
+                if (!detail::AlignUp(newL1Bytes, clusterSize, newL1AllocBytes) ||
+                    !detail::AlignUp(std::max<uint64_t>(m_BackingFileSize, clusterSize), clusterSize, newL1Offset) ||
+                    !detail::SafeAdd(newL1Offset, newL1AllocBytes, newEnd) ||
+                    !detail::FitsStreamOff(newEnd)) {
+                    return false;
+                }
+                if (!detail::WriteZeroRegion(m_File, newL1Offset, newL1AllocBytes)) {
+                    return false;
+                }
+                std::vector<uint64_t> beL1(static_cast<size_t>(newL1Size), 0);
+                for (size_t i = 0; i < m_L1Table.size(); ++i) {
+                    beL1[i] = SwapBe64(m_L1Table[i]);
+                }
+                if (!detail::WriteExactAt(m_File, newL1Offset, beL1.data(), static_cast<size_t>(newL1Bytes))) {
+                    return false;
+                }
+                const uint32_t beSize = SwapBe32(static_cast<uint32_t>(newL1Size));
+                const uint64_t beOff = SwapBe64(newL1Offset);
+                if (!detail::WriteExactAt(m_File, offsetof(Qcow2Header, l1Size), &beSize, sizeof(beSize)) ||
+                    !detail::WriteExactAt(m_File, offsetof(Qcow2Header, l1TableOffset), &beOff, sizeof(beOff))) {
+                    return false;
+                }
+                m_L1Table.resize(static_cast<size_t>(newL1Size), 0);
+                m_L1Offset = newL1Offset;
+                m_BackingFileSize = newEnd;
+            }
+
+            uint64_t l2TableOffset = m_L1Table[static_cast<size_t>(l1Idx)] & QCOW2_L1_OFFSET_MASK;
+            // Allocate L2 table cluster on demand
+            if (l2TableOffset == 0ULL) {
+                uint64_t newL2Offset = 0;
+                uint64_t newEnd = 0;
+                if (!detail::AlignUp(std::max<uint64_t>(m_BackingFileSize, clusterSize), clusterSize, newL2Offset) ||
+                    !detail::SafeAdd(newL2Offset, clusterSize, newEnd) ||
+                    !detail::FitsStreamOff(newEnd)) {
+                    return false;
+                }
+                if (!detail::WriteZeroRegion(m_File, newL2Offset, clusterSize)) {
+                    return false;
+                }
+                const uint64_t l1Val = newL2Offset | QCOW2_OFLAG_COPIED;
+                const uint64_t beL1Val = SwapBe64(l1Val);
+                if (!detail::WriteExactAt(m_File, m_L1Offset + l1Idx * sizeof(uint64_t), &beL1Val, sizeof(beL1Val))) {
+                    return false;
+                }
+                m_L1Table[static_cast<size_t>(l1Idx)] = l1Val;
+                m_BackingFileSize = newEnd;
+                l2TableOffset = newL2Offset;
+                m_CachedL2.assign(static_cast<size_t>(l2Entries), 0);
+                m_CachedL2Offset = l2TableOffset;
+            } else if (m_CachedL2Offset != l2TableOffset) {
+                const uint64_t l2Bytes = l2Entries * sizeof(uint64_t);
+                if (l2TableOffset < clusterSize ||
+                    (l2TableOffset % clusterSize) != 0ULL ||
+                    l2TableOffset > m_BackingFileSize ||
+                    clusterSize > (m_BackingFileSize - l2TableOffset)) {
+                    return false;
+                }
+                m_CachedL2.assign(static_cast<size_t>(l2Entries), 0);
+                m_File.clear();
+                m_File.seekg(static_cast<std::streamoff>(l2TableOffset), std::ios::beg);
+                if (!m_File) return false;
+                m_File.read(reinterpret_cast<char*>(m_CachedL2.data()), static_cast<std::streamsize>(l2Bytes));
+                if (m_File.gcount() != static_cast<std::streamsize>(l2Bytes)) {
+                    m_CachedL2.clear();
+                    m_CachedL2Offset = std::numeric_limits<uint64_t>::max();
+                    m_File.clear();
+                    return false;
+                }
+                for (auto& entry : m_CachedL2) {
+                    entry = SwapBe64(entry);
+                }
+                m_CachedL2Offset = l2TableOffset;
+            }
+
+            const uint64_t l2Entry = m_CachedL2[static_cast<size_t>(l2Idx)];
+            if ((l2Entry & QCOW2_OFLAG_COMPRESSED) != 0ULL ||
+                (l2Entry & 0x3F000000000001FEULL) != 0ULL) {
+                return false;
+            }
+
+            uint64_t clusterOffset = ((l2Entry & QCOW2_OFLAG_ZERO) == 0ULL)
+                ? (l2Entry & QCOW2_L2_OFFSET_MASK)
+                : 0ULL;
+
+            // Allocate data cluster on demand
+            if (clusterOffset == 0ULL) {
+                uint64_t newClusterOff = 0;
+                uint64_t newEnd = 0;
+                if (!detail::AlignUp(std::max<uint64_t>(m_BackingFileSize, clusterSize), clusterSize, newClusterOff) ||
+                    !detail::SafeAdd(newClusterOff, clusterSize, newEnd) ||
+                    !detail::FitsStreamOff(newEnd)) {
+                    return false;
+                }
+                if (!detail::WriteZeroRegion(m_File, newClusterOff, clusterSize)) {
+                    return false;
+                }
+                const uint64_t l2Val = newClusterOff | QCOW2_OFLAG_COPIED;
+                const uint64_t beL2Val = SwapBe64(l2Val);
+                if (!detail::WriteExactAt(m_File, l2TableOffset + l2Idx * sizeof(uint64_t), &beL2Val, sizeof(beL2Val))) {
+                    return false;
+                }
+                m_CachedL2[static_cast<size_t>(l2Idx)] = l2Val;
+                m_BackingFileSize = newEnd;
+                clusterOffset = newClusterOff;
+            }
+
+            uint64_t writeOff = 0;
+            uint64_t writeEnd = 0;
+            if (clusterOffset < clusterSize ||
+                (clusterOffset % clusterSize) != 0ULL ||
+                clusterOffset > m_BackingFileSize ||
+                clusterSize > (m_BackingFileSize - clusterOffset) ||
+                !detail::SafeAdd(clusterOffset, inClusterOffset, writeOff) ||
+                !detail::SafeAdd(writeOff, chunk, writeEnd) ||
+                !detail::FitsStreamOff(writeEnd)) {
+                return false;
+            }
+
+            if (!detail::WriteExactAt(m_File, writeOff, src, chunk)) {
+                return false;
+            }
+
+            src += chunk;
+            currentOffset += chunk;
+            remaining -= chunk;
+        }
+
+        m_File.flush();
+        return static_cast<bool>(m_File);
+    }
+
 private:
-    explicit Qcow2Disk(std::filesystem::path path) : m_Path(std::move(path)) {}
+    Qcow2Disk(std::filesystem::path path, bool readWrite)
+        : m_Path(std::move(path)), m_ReadWrite(readWrite) {}
 
     bool Initialize(std::string* outError) {
-        m_File.open(m_Path, std::ios::binary);
+        const std::ios::openmode mode = m_ReadWrite
+            ? (std::ios::binary | std::ios::in | std::ios::out)
+            : (std::ios::binary | std::ios::in);
+        m_File.open(m_Path, mode);
         if (!m_File.is_open()) {
             if (outError) *outError = "Failed to open QCOW2 file: " + m_Path.string();
             return false;
@@ -1628,6 +2884,7 @@ private:
             if (outError) *outError = "File too small to be a valid QCOW2 image";
             return false;
         }
+        m_BackingFileSize = fileSize;
 
         Qcow2Header hdr{};
         m_File.clear();
@@ -1645,13 +2902,37 @@ private:
             return false;
         }
 
+        const uint32_t cryptMethod = SwapBe32(hdr.cryptMethod);
+        if (cryptMethod != 0U) {
+            if (outError) *outError = "Encrypted QCOW2 images are not supported";
+            return false;
+        }
+
+        const uint64_t backingOff = SwapBe64(hdr.backingFileOffset);
+        const uint32_t backingSz = SwapBe32(hdr.backingFileSize);
+        if (backingSz > 0U) {
+            uint64_t backingEnd = 0;
+            if (backingOff < sizeof(Qcow2Header) ||
+                !detail::SafeAdd(backingOff, backingSz, backingEnd) ||
+                backingEnd > fileSize) {
+                if (outError) *outError = "Corrupted QCOW2 backing file descriptor bounds";
+                return false;
+            }
+        }
+
         m_ClusterBits = SwapBe32(hdr.clusterBits);
         if (m_ClusterBits < 9 || m_ClusterBits > 21) {
             if (outError) *outError = "Invalid QCOW2 clusterBits (must be 9..21)";
             return false;
         }
+        const uint64_t clusterSize = 1ULL << m_ClusterBits;
 
         m_VirtualSize = SwapBe64(hdr.size);
+        if (m_VirtualSize == 0 || !detail::FitsStreamOff(m_VirtualSize)) {
+            if (outError) *outError = "Invalid QCOW2 virtual size (zero or exceeds 63-bit offset range)";
+            return false;
+        }
+
         const uint32_t l1Size = SwapBe32(hdr.l1Size);
         const uint64_t l1Offset = SwapBe64(hdr.l1TableOffset);
 
@@ -1663,10 +2944,12 @@ private:
 
         if (l1Size > 0) {
             const uint64_t l1Bytes = static_cast<uint64_t>(l1Size) * sizeof(uint64_t);
-            if (l1Offset == 0 || l1Offset > fileSize || l1Bytes > fileSize - l1Offset) {
-                if (outError) *outError = "QCOW2 L1 table offset/size out of file bounds";
+            if (l1Offset < clusterSize || (l1Offset % clusterSize) != 0ULL ||
+                l1Offset > fileSize || l1Bytes > fileSize - l1Offset) {
+                if (outError) *outError = "QCOW2 L1 table offset/size misaligned or out of file bounds";
                 return false;
             }
+            m_L1Offset = l1Offset;
             m_L1Table.resize(l1Size);
             m_File.clear();
             m_File.seekg(static_cast<std::streamoff>(l1Offset), std::ios::beg);
@@ -1677,6 +2960,20 @@ private:
             }
             for (auto& entry : m_L1Table) {
                 entry = SwapBe64(entry);
+                // Reserved bits 56..62 and low 9 bits must be zero per QCOW2 spec
+                if ((entry & 0x7F000000000001FFULL) != 0ULL) {
+                    if (outError) *outError = "Corrupted QCOW2 L1 entry (non-zero reserved bits)";
+                    return false;
+                }
+                const uint64_t l2Off = entry & QCOW2_L1_OFFSET_MASK;
+                if (l2Off != 0ULL) {
+                    if (l2Off < clusterSize || (l2Off % clusterSize) != 0ULL ||
+                        l2Off > fileSize || clusterSize > (fileSize - l2Off) ||
+                        !detail::FitsStreamOff(l2Off + clusterSize)) {
+                        if (outError) *outError = "Corrupted QCOW2 L1 entry points outside file or misaligned";
+                        return false;
+                    }
+                }
             }
         }
 
@@ -1685,10 +2982,13 @@ private:
     }
 
     std::filesystem::path m_Path;
-    std::ifstream         m_File;
+    std::fstream          m_File;
     VirtualDiskFormat     m_Format{VirtualDiskFormat::Qcow2};
     uint64_t              m_VirtualSize{0};
+    uint64_t              m_BackingFileSize{0};
+    uint64_t              m_L1Offset{0};
     uint32_t              m_ClusterBits{16};
+    bool                  m_ReadWrite{false};
     std::vector<uint64_t> m_L1Table;
     std::vector<uint64_t> m_CachedL2;
     uint64_t              m_CachedL2Offset{std::numeric_limits<uint64_t>::max()};
@@ -1698,7 +2998,8 @@ namespace detail {
 
 inline std::unique_ptr<IVirtualDisk> TryOpenVmdkFlatDescriptor(const std::filesystem::path& descriptorPath,
                                                                const std::string& content,
-                                                               std::string* outError) {
+                                                               std::string* outError,
+                                                               bool readWrite = false) {
     size_t pos = 0;
     while (pos < content.size()) {
         size_t nl = content.find('\n', pos);
@@ -1727,6 +3028,10 @@ inline std::unique_ptr<IVirtualDisk> TryOpenVmdkFlatDescriptor(const std::filesy
         std::string_view rest = line;
         const std::string_view access = nextToken(rest);
         if (access != "RW" && access != "RDONLY") continue;
+        if (readWrite && access == "RDONLY") {
+            if (outError) *outError = "Cannot open RDONLY VMDK flat extent for writing";
+            return nullptr;
+        }
 
         const std::string_view sectorsTok = nextToken(rest);
         uint64_t sectors = 0;
@@ -1764,6 +3069,13 @@ inline std::unique_ptr<IVirtualDisk> TryOpenVmdkFlatDescriptor(const std::filesy
             }
         }
 
+        uint64_t totalEndSectors = 0;
+        if (!SafeAdd(offsetSectors, sectors, totalEndSectors) ||
+            totalEndSectors > (std::numeric_limits<uint64_t>::max() / 512ULL)) {
+            if (outError) *outError = "VMDK flat extent offset + length overflow";
+            return nullptr;
+        }
+
         const std::filesystem::path flatPath = descriptorPath.parent_path() / std::filesystem::path(extentRel);
         if (!std::filesystem::exists(flatPath)) {
             if (outError) *outError = "VMDK flat extent file not found: " + flatPath.string();
@@ -1771,7 +3083,7 @@ inline std::unique_ptr<IVirtualDisk> TryOpenVmdkFlatDescriptor(const std::filesy
         }
 
         return RawDisk::Open(flatPath, outError, VirtualDiskFormat::VmdkFlat,
-                             offsetSectors * 512ULL, sectors * 512ULL);
+                             offsetSectors * 512ULL, sectors * 512ULL, readWrite);
     }
 
     if (outError) *outError = "No valid FLAT extent found in VMDK descriptor";
@@ -1783,7 +3095,9 @@ inline std::unique_ptr<IVirtualDisk> TryOpenVmdkFlatDescriptor(const std::filesy
 // ============================================================================
 // Factory: OpenVirtualDisk
 // ============================================================================
-inline std::unique_ptr<IVirtualDisk> OpenVirtualDisk(const std::filesystem::path& path, std::string* outError = nullptr) {
+inline std::unique_ptr<IVirtualDisk> OpenVirtualDisk(const std::filesystem::path& path,
+                                                     std::string* outError = nullptr,
+                                                     bool readWrite = false) {
     if (!std::filesystem::exists(path)) {
         if (outError) *outError = "File not found: " + path.string();
         return nullptr;
@@ -1810,13 +3124,13 @@ inline std::unique_ptr<IVirtualDisk> OpenVirtualDisk(const std::filesystem::path
         if (f.gcount() == 4) {
             if (SwapBe32(magic32) == QCOW2_MAGIC) {
                 f.close();
-                return Qcow2Disk::Open(path, outError);
+                return Qcow2Disk::Open(path, outError, readWrite);
             }
 
             // 2. Check VMDK Sparse ("KDMV" = 0x564d444b)
             if (magic32 == VMDK_SPARSE_MAGIC) {
                 f.close();
-                return VmdkDisk::Open(path, outError);
+                return VmdkDisk::Open(path, outError, readWrite);
             }
         }
     }
@@ -1829,7 +3143,7 @@ inline std::unique_ptr<IVirtualDisk> OpenVirtualDisk(const std::filesystem::path
         f.read(reinterpret_cast<char*>(&vdiSig), 4);
         if (f.gcount() == 4 && vdiSig == VDI_IMAGE_SIGNATURE) {
             f.close();
-            return VdiDisk::Open(path, outError);
+            return VdiDisk::Open(path, outError, readWrite);
         }
     }
 
@@ -1841,7 +3155,7 @@ inline std::unique_ptr<IVirtualDisk> OpenVirtualDisk(const std::filesystem::path
         f.read(sig, 8);
         if (f.gcount() == 8 && std::memcmp(sig, VHDX_FILE_IDENTIFIER, 8) == 0) {
             f.close();
-            return VhdxDisk::Open(path, outError);
+            return VhdxDisk::Open(path, outError, readWrite);
         }
     }
 
@@ -1852,7 +3166,7 @@ inline std::unique_ptr<IVirtualDisk> OpenVirtualDisk(const std::filesystem::path
         f.read(sig, 8);
         if (f.gcount() == 8 && std::memcmp(sig, VHD_COOKIE_FOOTER, 8) == 0) {
             f.close();
-            return VhdDisk::Open(path, outError);
+            return VhdDisk::Open(path, outError, readWrite);
         }
 
         f.clear();
@@ -1860,7 +3174,7 @@ inline std::unique_ptr<IVirtualDisk> OpenVirtualDisk(const std::filesystem::path
         f.read(sig, 8);
         if (f.gcount() == 8 && std::memcmp(sig, VHD_COOKIE_FOOTER, 8) == 0) {
             f.close();
-            return VhdDisk::Open(path, outError);
+            return VhdDisk::Open(path, outError, readWrite);
         }
     }
 
@@ -1880,7 +3194,7 @@ inline std::unique_ptr<IVirtualDisk> OpenVirtualDisk(const std::filesystem::path
             const bool isVmdkFlatText = hasDescHeader || (ext == ".vmdk" && text.find("FLAT \"") != std::string::npos);
             if (isVmdkFlatText) {
                 f.close();
-                return detail::TryOpenVmdkFlatDescriptor(path, text, outError);
+                return detail::TryOpenVmdkFlatDescriptor(path, text, outError, readWrite);
             }
         }
     }
@@ -1888,7 +3202,7 @@ inline std::unique_ptr<IVirtualDisk> OpenVirtualDisk(const std::filesystem::path
     // 7. Check Raw Disk Image (.img / .raw)
     if (ext == ".img" || ext == ".raw") {
         f.close();
-        return RawDisk::Open(path, outError, VirtualDiskFormat::RawImage);
+        return RawDisk::Open(path, outError, VirtualDiskFormat::RawImage, 0, 0, readWrite);
     }
 
     if (outError) *outError = "Unsupported virtual disk format or unrecognized signature.";

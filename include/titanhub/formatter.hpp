@@ -70,8 +70,12 @@ public:
                 uint32_t nodeSize = 16384U;
                 std::memcpy(header.data() + 0x10090, &sectorSize, sizeof(sectorSize));
                 std::memcpy(header.data() + 0x10094, &nodeSize, sizeof(nodeSize));
+                uint16_t csumType = 0U; // BTRFS_CSUM_TYPE_CRC32 (Castagnoli CRC32C)
+                std::memcpy(header.data() + 0x100C4, &csumType, sizeof(csumType));
                 const size_t copyLen = std::min<size_t>(safeLabel.size(), 255);
                 std::memcpy(header.data() + 0x1012F, safeLabel.data(), copyLen);
+                const uint32_t sbCsum = ComputeCrc32c(header.data() + 0x10020, 0x1000U - 0x20U);
+                std::memcpy(header.data() + 0x10000, &sbCsum, sizeof(sbCsum));
                 break;
             }
             case FsFormat::ReFS: {
@@ -83,6 +87,8 @@ public:
                 uint32_t spc = 8U;
                 std::memcpy(header.data() + 0x28, &bps, sizeof(bps));
                 std::memcpy(header.data() + 0x2C, &spc, sizeof(spc));
+                header[0x30] = 3U;  // ReFS major version 3
+                header[0x31] = 12U; // ReFS minor version 12
                 header[510] = 0x55;
                 header[511] = 0xAA;
                 break;
@@ -149,6 +155,7 @@ public:
                 uint16_t extMagic = 0xEF53U;
                 uint32_t compat = (format == FsFormat::Ext2) ? 0U : 0x0004U; // HAS_JOURNAL
                 uint32_t incompat = (format == FsFormat::Ext4) ? 0x0040U : 0U; // EXTENTS
+                uint32_t roCompat = (format == FsFormat::Ext4) ? 0x0400U : 0U; // METADATA_CSUM
 
                 std::memcpy(header.data() + 0x400, &inodeCount, sizeof(inodeCount));
                 std::memcpy(header.data() + 0x404, &blocks4k, sizeof(blocks4k));
@@ -156,21 +163,32 @@ public:
                 std::memcpy(header.data() + 0x438, &extMagic, sizeof(extMagic));
                 std::memcpy(header.data() + 0x45C, &compat, sizeof(compat));
                 std::memcpy(header.data() + 0x460, &incompat, sizeof(incompat));
+                std::memcpy(header.data() + 0x464, &roCompat, sizeof(roCompat));
                 const size_t copyLen = std::min<size_t>(safeLabel.size(), 16);
                 std::memcpy(header.data() + 0x478, safeLabel.data(), copyLen);
+                if (format == FsFormat::Ext4) {
+                    header[0x575] = 1U; // EXT4_CRC32C_CHKSUM
+                    const uint32_t sbCsum = ComputeExt4SuperblockCrc32c(header.data() + 0x400);
+                    std::memcpy(header.data() + 0x7FC, &sbCsum, sizeof(sbCsum));
+                }
                 break;
             }
             case FsFormat::XFS: {
-                // XFS superblock at offset 0 (Big-Endian)
+                // XFS v5 superblock at offset 0 (Big-Endian) with Castagnoli CRC32C at 0xE0
                 std::memcpy(header.data() + 0, "XFSB", 4);
                 const uint32_t blkSizeBe = vhd::SwapBe32(4096U);
                 const uint64_t dblocksBe = vhd::SwapBe64(totalBytes / 4096ULL);
+                const uint16_t verNumBe = vhd::SwapBe16(0xB4A5U); // XFS v5 (low nibble == 5)
                 const uint16_t sectSizeBe = vhd::SwapBe16(512U);
                 std::memcpy(header.data() + 4, &blkSizeBe, sizeof(blkSizeBe));
                 std::memcpy(header.data() + 8, &dblocksBe, sizeof(dblocksBe));
+                std::memcpy(header.data() + 100, &verNumBe, sizeof(verNumBe));
                 std::memcpy(header.data() + 102, &sectSizeBe, sizeof(sectSizeBe));
                 const size_t copyLen = std::min<size_t>(safeLabel.size(), 12);
                 std::memcpy(header.data() + 108, safeLabel.data(), copyLen);
+                std::memset(header.data() + 0xE0, 0, 4);
+                const uint32_t xfsCrcBe = vhd::SwapBe32(ComputeCrc32c(header.data(), 512U));
+                std::memcpy(header.data() + 0xE0, &xfsCrcBe, sizeof(xfsCrcBe));
                 break;
             }
             case FsFormat::F2FS: {
@@ -229,12 +247,12 @@ public:
         }
         out.close();
 
-        // Immediate verification via DiskFormatDetector
-        const FsFormat verified = DiskFormatDetector::DetectFormat(targetPath.string());
-        if (verified != format) {
-            outError = "Post-format signature verification mismatch (expected " +
+        // Immediate verification via DiskFormatDetector (including superblock CRC32C when present)
+        const FsProbeResult verified = DiskFormatDetector::ProbeFile(targetPath.string());
+        if (verified.format != format || verified.corruptSuperblock) {
+            outError = "Post-format signature/checksum verification failed (expected " +
                        std::string(FsFormatToString(format)) + ", detected " +
-                       std::string(FsFormatToString(verified)) + ").";
+                       std::string(FsFormatToString(verified.format)) + ").";
             return false;
         }
 
