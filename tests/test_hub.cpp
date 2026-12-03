@@ -3522,6 +3522,1049 @@ void TestWave8DynamicGrowingMultiClusterReadWriteIntegrity() {
     fs::remove_all(tempDir);
 }
 
+void TestWave11MbrEbrAndHybridGptHardening() {
+    std::cout << "\n=== TestWave11MbrEbrAndHybridGptHardening ===\n";
+    fs::path tempDir = fs::temp_directory_path() / "titanhub_tests" / "wave11_mbr_ebr";
+    fs::create_directories(tempDir);
+
+    auto writeMbrEntry = [](std::vector<uint8_t>& img, size_t sectorOff, int slotIdx,
+                            uint8_t bootFlag, uint8_t sysId, uint32_t startLba, uint32_t secCount,
+                            const uint8_t* startChs = nullptr, const uint8_t* endChs = nullptr) {
+        const size_t off = sectorOff + 446U + static_cast<size_t>(slotIdx) * 16U;
+        img[off + 0] = bootFlag;
+        if (startChs) std::memcpy(img.data() + off + 1, startChs, 3);
+        img[off + 4] = sysId;
+        if (endChs) std::memcpy(img.data() + off + 5, endChs, 3);
+        std::memcpy(img.data() + off + 8, &startLba, 4);
+        std::memcpy(img.data() + off + 12, &secCount, 4);
+    };
+
+    // 1. Valid MBR Primary (FAT32) + Extended (0x0F) + 3-link EBR chain (Ext4 CRC32C, XFS v5 CRC32C, Btrfs CRC32C)
+    {
+        constexpr uint64_t TOTAL_BYTES = 4ULL * 1024ULL * 1024ULL; // 4 MiB = 8192 sectors
+        std::vector<uint8_t> img(TOTAL_BYTES, 0);
+        img[510] = 0x55; img[511] = 0xAA;
+
+        // Primary slot 0: FAT32 at LBA 64..575 (512 sectors)
+        writeMbrEntry(img, 0, 0, 0x80U, 0x0CU, 64U, 512U);
+        const size_t p1Off = 64U * 512U;
+        std::memcpy(img.data() + p1Off + 0x52, "FAT32   ", 8);
+        std::memcpy(img.data() + p1Off + 0x47, "MBR_PRIMARY", 11);
+
+        // Primary slot 1: Extended LBA (0x0F) at LBA 1024..7167 (6144 sectors)
+        constexpr uint32_t EXT_BASE = 1024U;
+        constexpr uint32_t EXT_SECS = 6144U;
+        writeMbrEntry(img, 0, 1, 0x00U, 0x0FU, EXT_BASE, EXT_SECS);
+
+        // EBR 0 at LBA 1024 -> logical Ext4 at LBA 1088 (rel 64, 512 secs) -> next EBR at EXT_BASE + 1024 (LBA 2048)
+        const size_t ebr0Off = static_cast<size_t>(EXT_BASE) * 512U;
+        img[ebr0Off + 510] = 0x55; img[ebr0Off + 511] = 0xAA;
+        writeMbrEntry(img, ebr0Off, 0, 0x00U, 0x83U, 64U, 512U);
+        writeMbrEntry(img, ebr0Off, 1, 0x00U, 0x05U, 1024U, 1024U);
+        {
+            const size_t base = static_cast<size_t>(1088U) * 512U;
+            uint16_t magic = 0xEF53U;
+            uint32_t incompat = 0x0040U;
+            uint32_t roCompat = 0x0400U;
+            std::memcpy(img.data() + base + 0x438, &magic, 2);
+            std::memcpy(img.data() + base + 0x460, &incompat, 4);
+            std::memcpy(img.data() + base + 0x464, &roCompat, 4);
+            std::memcpy(img.data() + base + 0x478, "EBR_EXT4", 8);
+            img[base + 0x575] = 1U;
+            const uint32_t csum = titanhub::ComputeExt4SuperblockCrc32c(img.data() + base + 0x400);
+            std::memcpy(img.data() + base + 0x7FC, &csum, 4);
+        }
+
+        // EBR 1 at LBA 2048 -> logical XFS v5 at LBA 2112 (rel 64, 512 secs) -> next EBR at EXT_BASE + 2048 (LBA 3072)
+        const size_t ebr1Off = static_cast<size_t>(EXT_BASE + 1024U) * 512U;
+        img[ebr1Off + 510] = 0x55; img[ebr1Off + 511] = 0xAA;
+        writeMbrEntry(img, ebr1Off, 0, 0x00U, 0x83U, 64U, 512U);
+        writeMbrEntry(img, ebr1Off, 1, 0x00U, 0x05U, 2048U, 1024U);
+        {
+            const size_t base = static_cast<size_t>(2112U) * 512U;
+            std::memcpy(img.data() + base, "XFSB", 4);
+            const uint16_t verBe = titanhub::vhd::SwapBe16(0xB4A5U);
+            const uint16_t secBe = titanhub::vhd::SwapBe16(512U);
+            std::memcpy(img.data() + base + 100, &verBe, 2);
+            std::memcpy(img.data() + base + 102, &secBe, 2);
+            std::memcpy(img.data() + base + 108, "EBR_XFS5", 8);
+            const uint32_t xCrc = titanhub::vhd::SwapBe32(titanhub::ComputeCrc32c(img.data() + base, 512U));
+            std::memcpy(img.data() + base + 0xE0, &xCrc, 4);
+        }
+
+        // EBR 2 at LBA 3072 -> logical Btrfs at LBA 3136 (rel 64, 512 secs) -> end of chain (slot 1 zero)
+        const size_t ebr2Off = static_cast<size_t>(EXT_BASE + 2048U) * 512U;
+        img[ebr2Off + 510] = 0x55; img[ebr2Off + 511] = 0xAA;
+        writeMbrEntry(img, ebr2Off, 0, 0x00U, 0x83U, 64U, 512U);
+        {
+            const size_t base = static_cast<size_t>(3136U) * 512U;
+            std::memcpy(img.data() + base + 0x10040, "_BHRfS_M", 8);
+            std::memcpy(img.data() + base + 0x1012F, "EBR_BTRFS", 9);
+            const uint32_t bCsum = titanhub::ComputeCrc32c(img.data() + base + 0x10020, 0x1000U - 0x20U);
+            std::memcpy(img.data() + base + 0x10000, &bCsum, 4);
+        }
+
+        fs::path p = tempDir / "valid_mbr_ebr_chain.raw";
+        WriteBytesToFile(p, img);
+        auto disk = titanhub::vhd::OpenVirtualDisk(p);
+        TEST_ASSERT(disk != nullptr, "Valid MBR + 3-link EBR chain raw image opened");
+        if (disk) {
+            titanhub::vhd::DiskIntegrityReport rep{};
+            TEST_ASSERT(disk->VerifyIntegrity(rep) && rep.overallValid, "Valid MBR + 3-link EBR chain VerifyIntegrity passed");
+            const auto& pt = rep.partitionTable;
+            TEST_ASSERT(pt.hasMbrSignature && !pt.isGpt && pt.hasExtendedPartition, "MBR + Extended Partition flags set");
+            TEST_ASSERT(pt.ebrChainDepth == 3U && !pt.ebrCycleDetected && !pt.ebrChainTruncated && !pt.ebrInvalidSignature,
+                        "EBR chain depth == 3 with zero errors");
+            TEST_ASSERT(pt.partitions.size() == 4U, "Discovered 1 primary + 3 logical EBR partitions");
+            if (pt.partitions.size() == 4U) {
+                TEST_ASSERT(pt.partitions[0].index == 1U && !pt.partitions[0].isLogical &&
+                            pt.partitions[0].detectedFs == titanhub::FsFormat::FAT32 && pt.partitions[0].fsLabel == "MBR_PRIMARY",
+                            "Primary partition 1 (FAT32) verified");
+                TEST_ASSERT(pt.partitions[1].index == 5U && pt.partitions[1].isLogical && pt.partitions[1].ebrLba == 1024ULL &&
+                            pt.partitions[1].detectedFs == titanhub::FsFormat::Ext4 && pt.partitions[1].fsLabel == "EBR_EXT4",
+                            "Logical EBR partition 5 (Ext4 CRC32C) verified");
+                TEST_ASSERT(pt.partitions[2].index == 6U && pt.partitions[2].isLogical && pt.partitions[2].ebrLba == 2048ULL &&
+                            pt.partitions[2].detectedFs == titanhub::FsFormat::XFS && pt.partitions[2].fsLabel == "EBR_XFS5",
+                            "Logical EBR partition 6 (XFS v5 CRC32C) verified");
+                TEST_ASSERT(pt.partitions[3].index == 7U && pt.partitions[3].isLogical && pt.partitions[3].ebrLba == 3072ULL &&
+                            pt.partitions[3].detectedFs == titanhub::FsFormat::Btrfs && pt.partitions[3].fsLabel == "EBR_BTRFS",
+                            "Logical EBR partition 7 (Btrfs CRC32C) verified");
+            }
+        }
+    }
+
+    // 2. EBR Self-Loop (nextRelStart == 0 pointing back to extBase) & Direct Self-Loop (EBR1 -> EBR1)
+    {
+        std::vector<uint8_t> img(1048576, 0); // 1 MiB = 2048 sectors
+        img[510] = 0x55; img[511] = 0xAA;
+        writeMbrEntry(img, 0, 0, 0x00U, 0x0FU, 128U, 1024U);
+        const size_t ebr0Off = 128U * 512U;
+        img[ebr0Off + 510] = 0x55; img[ebr0Off + 511] = 0xAA;
+        writeMbrEntry(img, ebr0Off, 0, 0x00U, 0x83U, 16U, 64U);
+        writeMbrEntry(img, ebr0Off, 1, 0x00U, 0x05U, 0U, 64U); // Self-loop relStart == 0!
+
+        fs::path p1 = tempDir / "ebr_self_loop_zero.raw";
+        WriteBytesToFile(p1, img);
+        auto d1 = titanhub::vhd::OpenVirtualDisk(p1);
+        titanhub::vhd::DiskIntegrityReport rep1{};
+        TEST_ASSERT(d1 != nullptr && !d1->VerifyIntegrity(rep1) && rep1.partitionTable.ebrCycleDetected && !rep1.partitionBoundsValid,
+                    "EBR self-loop (relStart == 0) detected cleanly without infinite loop");
+
+        // 3-node cycle: EBR0 (128) -> EBR1 (256) -> EBR2 (384) -> EBR1 (256, rel=128)
+        writeMbrEntry(img, ebr0Off, 1, 0x00U, 0x05U, 128U, 128U); // EBR1 at 128+128=256
+        const size_t ebr1Off = 256U * 512U;
+        img[ebr1Off + 510] = 0x55; img[ebr1Off + 511] = 0xAA;
+        writeMbrEntry(img, ebr1Off, 0, 0x00U, 0x83U, 16U, 64U);
+        writeMbrEntry(img, ebr1Off, 1, 0x00U, 0x05U, 256U, 128U); // EBR2 at 128+256=384
+        const size_t ebr2Off = 384U * 512U;
+        img[ebr2Off + 510] = 0x55; img[ebr2Off + 511] = 0xAA;
+        writeMbrEntry(img, ebr2Off, 0, 0x00U, 0x83U, 16U, 64U);
+        writeMbrEntry(img, ebr2Off, 1, 0x00U, 0x05U, 128U, 128U); // Cycle back to EBR1 (256)!
+
+        fs::path p2 = tempDir / "ebr_3node_cycle.raw";
+        WriteBytesToFile(p2, img);
+        auto d2 = titanhub::vhd::OpenVirtualDisk(p2);
+        titanhub::vhd::DiskIntegrityReport rep2{};
+        TEST_ASSERT(d2 != nullptr && !d2->VerifyIntegrity(rep2) && rep2.partitionTable.ebrCycleDetected &&
+                    rep2.partitionTable.ebrChainDepth == 3U && !rep2.partitionBoundsValid,
+                    "EBR 3-node cycle (EBR0->EBR1->EBR2->EBR1) detected cleanly at depth 3");
+    }
+
+    // 3. EBR Chain Exceeding Depth Cap (135 linked EBRs -> capped strictly at MAX_EBR_CHAIN_DEPTH = 128)
+    {
+        constexpr uint32_t CHAIN_LEN = 135U;
+        constexpr uint32_t EXT_BASE = 64U;
+        constexpr uint32_t STRIDE = 8U; // 8 sectors per EBR node
+        std::vector<uint8_t> img((EXT_BASE + (CHAIN_LEN + 2U) * STRIDE) * 512ULL, 0);
+        img[510] = 0x55; img[511] = 0xAA;
+        writeMbrEntry(img, 0, 0, 0x00U, 0x0FU, EXT_BASE, (CHAIN_LEN + 1U) * STRIDE);
+
+        for (uint32_t k = 0; k < CHAIN_LEN; ++k) {
+            const size_t ebrOff = static_cast<size_t>(EXT_BASE + k * STRIDE) * 512U;
+            img[ebrOff + 510] = 0x55; img[ebrOff + 511] = 0xAA;
+            writeMbrEntry(img, ebrOff, 0, 0x00U, 0x83U, 1U, 4U);
+            if (k + 1U < CHAIN_LEN) {
+                writeMbrEntry(img, ebrOff, 1, 0x00U, 0x05U, (k + 1U) * STRIDE, STRIDE);
+            }
+        }
+
+        fs::path p = tempDir / "ebr_depth_cap.raw";
+        WriteBytesToFile(p, img);
+        auto d = titanhub::vhd::OpenVirtualDisk(p);
+        titanhub::vhd::DiskIntegrityReport rep{};
+        TEST_ASSERT(d != nullptr && !d->VerifyIntegrity(rep) &&
+                    rep.partitionTable.ebrChainTruncated &&
+                    rep.partitionTable.ebrChainDepth == titanhub::vhd::IVirtualDisk::MAX_EBR_CHAIN_DEPTH &&
+                    !rep.partitionBoundsValid,
+                    "EBR chain exceeding 128 links halted cleanly at MAX_EBR_CHAIN_DEPTH cap");
+    }
+
+    // 4. EBR Invalid Signature, OOB Logical Partition, Overlapping MBR Primaries, LBA 0, and Bad CHS
+    {
+        // 4a. Bad EBR boot signature
+        std::vector<uint8_t> img1(524288, 0);
+        img1[510] = 0x55; img1[511] = 0xAA;
+        writeMbrEntry(img1, 0, 0, 0x00U, 0x0FU, 64U, 512U); // EBR at 64 has 0x0000 signature
+        fs::path p1 = tempDir / "ebr_bad_sig.raw";
+        WriteBytesToFile(p1, img1);
+        auto d1 = titanhub::vhd::OpenVirtualDisk(p1);
+        titanhub::vhd::DiskIntegrityReport rep1{};
+        TEST_ASSERT(d1 != nullptr && !d1->VerifyIntegrity(rep1) && rep1.partitionTable.ebrInvalidSignature,
+                    "EBR missing 0x55AA signature flagged cleanly");
+
+        // 4b. EBR logical partition extending past extended container
+        std::vector<uint8_t> img2(524288, 0);
+        img2[510] = 0x55; img2[511] = 0xAA;
+        writeMbrEntry(img2, 0, 0, 0x00U, 0x0FU, 64U, 128U);
+        const size_t eOff = 64U * 512U;
+        img2[eOff + 510] = 0x55; img2[eOff + 511] = 0xAA;
+        writeMbrEntry(img2, eOff, 0, 0x00U, 0x83U, 16U, 400U); // Exceeds extended container!
+        fs::path p2 = tempDir / "ebr_oob_logical.raw";
+        WriteBytesToFile(p2, img2);
+        auto d2 = titanhub::vhd::OpenVirtualDisk(p2);
+        titanhub::vhd::DiskIntegrityReport rep2{};
+        TEST_ASSERT(d2 != nullptr && !d2->VerifyIntegrity(rep2) &&
+                    rep2.partitionTable.mbrHasOutOfBoundsPartitions &&
+                    rep2.partitionTable.partitions.empty(),
+                    "EBR logical partition exceeding extended container rejected cleanly");
+
+        // 4c. Overlapping primary MBR partitions + LBA 0 + invalid CHS (sector == 0)
+        std::vector<uint8_t> img3(524288, 0);
+        img3[510] = 0x55; img3[511] = 0xAA;
+        const uint8_t badChs[3] = {1U, 0U, 5U}; // Head=1, Sector=0 (ILLEGAL!), Cyl=5
+        writeMbrEntry(img3, 0, 0, 0x80U, 0x83U, 64U, 200U, badChs, badChs);
+        writeMbrEntry(img3, 0, 1, 0x00U, 0x83U, 150U, 200U); // Overlaps slot 0 [64..264)!
+        writeMbrEntry(img3, 0, 2, 0x00U, 0x0CU, 0U, 100U);   // Starts at LBA 0!
+        fs::path p3 = tempDir / "mbr_overlap_chs_lba0.raw";
+        WriteBytesToFile(p3, img3);
+        auto d3 = titanhub::vhd::OpenVirtualDisk(p3);
+        titanhub::vhd::DiskIntegrityReport rep3{};
+        TEST_ASSERT(d3 != nullptr && !d3->VerifyIntegrity(rep3) &&
+                    rep3.partitionTable.mbrHasOverlappingPartitions &&
+                    rep3.partitionTable.mbrHasOutOfBoundsPartitions &&
+                    rep3.partitionTable.mbrHasInvalidChs &&
+                    !rep3.partitionBoundsValid,
+                    "MBR overlapping primaries, LBA 0 start, and invalid CHS (sector==0) all caught");
+    }
+
+    // 5. Hybrid GPT/MBR (Valid + Corrupt Combinations + Overlapping GPT Partitions)
+    {
+        std::vector<GoldenPartitionSpec> specs;
+        std::vector<uint8_t> hybridValid = BuildGoldenGpt7FsRawDisk(specs);
+        // Reconfigure MBR into valid Hybrid MBR: 0xEE covers LBA 1..63, slot 1 mirrors GPT partition 1 (64..575)
+        std::memset(hybridValid.data() + 446, 0, 64);
+        writeMbrEntry(hybridValid, 0, 0, 0x00U, 0xEEU, 1U, 63U);
+        writeMbrEntry(hybridValid, 0, 1, 0x80U, 0x83U, static_cast<uint32_t>(specs[0].firstLba),
+                      static_cast<uint32_t>(specs[0].sectorCount));
+        fs::path ph1 = tempDir / "hybrid_gpt_valid.raw";
+        WriteBytesToFile(ph1, hybridValid);
+        auto dh1 = titanhub::vhd::OpenVirtualDisk(ph1);
+        titanhub::vhd::DiskIntegrityReport reph1{};
+        TEST_ASSERT(dh1 != nullptr && dh1->VerifyIntegrity(reph1) && reph1.overallValid &&
+                    reph1.partitionTable.hasHybridMbr && reph1.partitionTable.isGpt &&
+                    reph1.partitionTable.hybridMbrPartitionCount == 1U &&
+                    reph1.partitionTable.partitions.size() == 7U && !reph1.warnings.empty(),
+                    "Valid Hybrid GPT/MBR resolves GPT authoritatively with warning and 7 partitions");
+
+        // 5b. Corrupt Hybrid GPT/MBR: BOTH Primary & Backup GPT corrupted -> must NOT silently pass!
+        std::vector<uint8_t> hybridBadGpt = hybridValid;
+        const uint64_t totalSectors = hybridBadGpt.size() / 512ULL;
+        std::memset(hybridBadGpt.data() + 512, 0xAA, 512);
+        std::memset(hybridBadGpt.data() + (totalSectors - 1ULL) * 512ULL, 0xBB, 512);
+        fs::path ph2 = tempDir / "hybrid_gpt_double_corrupt.raw";
+        WriteBytesToFile(ph2, hybridBadGpt);
+        auto dh2 = titanhub::vhd::OpenVirtualDisk(ph2);
+        titanhub::vhd::DiskIntegrityReport reph2{};
+        TEST_ASSERT(dh2 != nullptr && !dh2->VerifyIntegrity(reph2) &&
+                    reph2.partitionTable.hasHybridMbr && !reph2.partitionTable.isGpt &&
+                    !reph2.gptCrcValid && reph2.partitionTable.partitions.empty(),
+                    "Corrupt Hybrid GPT/MBR (both Primary & Backup GPT wiped) rejected cleanly");
+
+        // 5c. Corrupt Hybrid MBR where legacy entry overlaps 0xEE protective span
+        std::vector<uint8_t> hybridOverlap = BuildGoldenGpt7FsRawDisk(specs); // 0xEE covers 1..8191
+        writeMbrEntry(hybridOverlap, 0, 1, 0x80U, 0x07U, 64U, 512U); // Overlaps 0xEE!
+        fs::path ph3 = tempDir / "hybrid_mbr_overlap_ee.raw";
+        WriteBytesToFile(ph3, hybridOverlap);
+        auto dh3 = titanhub::vhd::OpenVirtualDisk(ph3);
+        titanhub::vhd::DiskIntegrityReport reph3{};
+        TEST_ASSERT(dh3 != nullptr && !dh3->VerifyIntegrity(reph3) &&
+                    reph3.partitionTable.hasHybridMbr &&
+                    reph3.partitionTable.mbrHasOverlappingPartitions &&
+                    !reph3.partitionBoundsValid,
+                    "Hybrid GPT/MBR with legacy entry overlapping 0xEE flagged cleanly");
+
+        // 5d. GPT with overlapping partition entries (valid CRC32s!)
+        std::vector<uint8_t> gptOverlap = BuildGoldenGpt7FsRawDisk(specs);
+        // Make GPT entry 1 overlap GPT entry 0 (entry 0 is LBA 64..575; set entry 1 to LBA 200..711)
+        const uint64_t ovFirst = 200ULL;
+        const uint64_t ovLast = 711ULL;
+        std::memcpy(gptOverlap.data() + 1024 + 128 + 32, &ovFirst, 8);
+        std::memcpy(gptOverlap.data() + 1024 + 128 + 40, &ovLast, 8);
+        const uint32_t ovEntCrc = titanhub::vhd::ComputeCrc32(gptOverlap.data() + 1024, 128U * 128U);
+        std::memcpy(gptOverlap.data() + 512 + 88, &ovEntCrc, 4);
+        std::memset(gptOverlap.data() + 512 + 16, 0, 4);
+        const uint32_t ovHdrCrc = titanhub::vhd::ComputeCrc32(gptOverlap.data() + 512, 92U);
+        std::memcpy(gptOverlap.data() + 512 + 16, &ovHdrCrc, 4);
+        fs::path ph4 = tempDir / "gpt_overlapping_parts.raw";
+        WriteBytesToFile(ph4, gptOverlap);
+        auto dh4 = titanhub::vhd::OpenVirtualDisk(ph4);
+        titanhub::vhd::DiskIntegrityReport reph4{};
+        TEST_ASSERT(dh4 != nullptr && !dh4->VerifyIntegrity(reph4) &&
+                    reph4.partitionTable.gptHasOverlappingPartitions &&
+                    !reph4.partitionBoundsValid,
+                    "GPT overlapping partition entries caught cleanly even with valid CRCs");
+    }
+
+    fs::remove_all(tempDir);
+}
+
+void TestWave11All6ContainersRandomIoSparseAndChainedConversion() {
+    std::cout << "\n=== TestWave11All6ContainersRandomIoSparseAndChainedConversion ===\n";
+    fs::path tempDir = fs::temp_directory_path() / "titanhub_tests" / "wave11_6containers";
+    fs::create_directories(tempDir);
+
+    // 1. FIPS 180-4 SHA-256 self-test vectors
+    {
+        const auto hEmpty = titanhub::vhd::Sha256ToHex(titanhub::vhd::ComputeSha256("", 0));
+        const auto hAbc = titanhub::vhd::Sha256ToHex(titanhub::vhd::ComputeSha256("abc", 3));
+        const char* msg56 = "abcdbcdecdefdefgefghfghighijhijkijkljklmklmnlmnomnopnopq";
+        const auto h56 = titanhub::vhd::Sha256ToHex(titanhub::vhd::ComputeSha256(msg56, 56));
+        TEST_ASSERT(hEmpty == "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
+                    "FIPS 180-4 SHA-256(\"\") exact match");
+        TEST_ASSERT(hAbc == "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad",
+                    "FIPS 180-4 SHA-256(\"abc\") exact match");
+        TEST_ASSERT(h56 == "248d6a61d20638b8e5c026930c3e6039a33ce45964ff2167f6ecedd419db06c1",
+                    "FIPS 180-4 SHA-256(56-byte multi-block) exact match");
+    }
+
+    // 2. Multi-cluster random-I/O, sparse zero holes, unaligned cross-cluster R/W & dynamic growth across ALL 6 containers
+    struct RandomIoCase {
+        const char*                        name;
+        const char*                        filename;
+        titanhub::vhd::VirtualDiskFormat   format;
+        uint64_t                           virtualSize;
+        uint32_t                           blockSize;
+        uint32_t                           seed;
+    };
+    const std::vector<RandomIoCase> rwCases = {
+        {"RawImage",    "randio.raw",     titanhub::vhd::VirtualDiskFormat::RawImage,    512ULL * 1024ULL,  0U,             0x1101U},
+        {"VhdFixed",    "randio_fix.vhd", titanhub::vhd::VirtualDiskFormat::VhdFixed,    512ULL * 1024ULL,  0U,             0x1102U},
+        {"VhdDynamic",  "randio_dyn.vhd", titanhub::vhd::VirtualDiskFormat::VhdDynamic,  512ULL * 1024ULL,  65536U,         0x1103U},
+        {"VhdxDynamic", "randio.vhdx",    titanhub::vhd::VirtualDiskFormat::VhdxDynamic, 4ULL * 1048576ULL, 1048576U,       0x1104U},
+        {"VdiDynamic",  "randio.vdi",     titanhub::vhd::VirtualDiskFormat::VdiDynamic,  512ULL * 1024ULL,  65536U,         0x1105U},
+        {"VmdkSparse",  "randio.vmdk",    titanhub::vhd::VirtualDiskFormat::VmdkSparse,  512ULL * 1024ULL,  4096U,          0x1106U},
+        {"Qcow2",       "randio.qcow2",   titanhub::vhd::VirtualDiskFormat::Qcow2,       512ULL * 1024ULL,  4096U,          0x1107U}
+    };
+
+    for (const auto& rc : rwCases) {
+        fs::path p = tempDir / rc.filename;
+        std::string err;
+        TEST_ASSERT(titanhub::vhd::CreateEmptyVirtualDisk(p, rc.format, rc.virtualSize, &err, rc.blockSize),
+                    std::string(rc.name) + ": CreateEmptyVirtualDisk succeeded");
+
+        auto disk = titanhub::vhd::OpenVirtualDisk(p, &err, true);
+        TEST_ASSERT(disk != nullptr && disk->IsReadWrite() && disk->GetFormat() == rc.format,
+                    std::string(rc.name) + ": opened read-write with exact format");
+        if (!disk) continue;
+
+        // Verify untouched sparse holes read back as 100% pure zeros
+        std::vector<uint8_t> initHole(8192U, 0xA5U);
+        bool sparseZerosOk = disk->ReadBytes(137U, initHole.size(), initHole.data()) &&
+                             titanhub::CompressionEngine::IsAllZero(initHole);
+        TEST_ASSERT(sparseZerosOk, std::string(rc.name) + ": initial sparse/unallocated hole reads pure zeros");
+
+        std::vector<uint8_t> shadow(static_cast<size_t>(rc.virtualSize), 0);
+        std::mt19937 rng(rc.seed);
+        bool allOpsOk = true;
+
+        // Reserve last 64 KiB as an untouched sparse hole (except one tail byte check) on small disks,
+        // or middle block [1 MiB..2 MiB) on 4 MiB VHDX, to verify holes stay zeroed after heavy adjacent writes!
+        const uint64_t holeStart = (rc.virtualSize >= 4ULL * 1048576ULL) ? (1ULL * 1048576ULL) : (256ULL * 1024ULL);
+        const uint64_t holeLen   = (rc.virtualSize >= 4ULL * 1048576ULL) ? (1ULL * 1048576ULL) : (64ULL * 1024ULL);
+
+        for (int op = 0; op < 60; ++op) {
+            // Mix tiny unaligned writes, cross-cluster/cross-block writes, and overwrites
+            const size_t maxSpan = (op % 5 == 0) ? 70000U : ((op % 3 == 0) ? 9000U : 777U);
+            const size_t len = (rng() % maxSpan) + 1U;
+            uint64_t off = rng() % (rc.virtualSize - len);
+
+            // Keep the designated sparse hole completely untouched
+            if (titanhub::vhd::detail::RangesOverlapU64(off, len, holeStart, holeLen)) {
+                off = (op % 2 == 0) ? (rng() % (holeStart - std::min<uint64_t>(holeStart - 1ULL, len))) :
+                                      (holeStart + holeLen + (rng() % std::max<uint64_t>(1ULL, rc.virtualSize - (holeStart + holeLen) - len)));
+                if (off + len > rc.virtualSize) off = rc.virtualSize - len;
+                if (titanhub::vhd::detail::RangesOverlapU64(off, len, holeStart, holeLen)) continue;
+            }
+
+            std::vector<uint8_t> payload(len);
+            for (auto& b : payload) b = static_cast<uint8_t>((rng() & 0xFFU) | 1U);
+
+            if (!disk->WriteBytes(off, len, payload.data())) {
+                allOpsOk = false;
+                break;
+            }
+            std::memcpy(shadow.data() + off, payload.data(), len);
+
+            // Immediate unaligned readback check across the written span + neighbors
+            const uint64_t rOff = (off >= 33ULL) ? (off - 33ULL) : 0ULL;
+            const size_t rLen = static_cast<size_t>(std::min<uint64_t>(rc.virtualSize - rOff, len + 97U));
+            std::vector<uint8_t> got(rLen, 0xCC);
+            if (!disk->ReadBytes(rOff, rLen, got.data()) ||
+                std::memcmp(got.data(), shadow.data() + rOff, rLen) != 0) {
+                allOpsOk = false;
+                break;
+            }
+        }
+
+        // Verify untouched sparse hole is STILL 100% zeros
+        std::vector<uint8_t> holeCheck(4096U, 0xFFU);
+        const bool holeStillZero = disk->ReadBytes(holeStart + 509ULL, holeCheck.size(), holeCheck.data()) &&
+                                   titanhub::CompressionEngine::IsAllZero(holeCheck);
+        // Verify write crossing virtual EOF is rejected cleanly
+        uint8_t dummy[16]{1, 2, 3};
+        const bool eofWriteRejected = !disk->WriteBytes(rc.virtualSize - 4ULL, sizeof(dummy), dummy);
+
+        disk->Close();
+        disk.reset();
+
+        TEST_ASSERT(allOpsOk && holeStillZero && eofWriteRejected,
+                    std::string(rc.name) + ": 60 random cross-cluster unaligned R/W ops, sparse hole & EOF guard passed");
+
+        // Reopen Read-Only, VerifyIntegrity, and check full-disk SHA-256 + CRC32 against shadow array
+        auto ro = titanhub::vhd::OpenVirtualDisk(p, &err, false);
+        titanhub::vhd::DiskIntegrityReport rep{};
+        std::array<uint8_t, 32> diskSha{};
+        uint32_t diskCrc = 0;
+        const auto expectedSha = titanhub::vhd::ComputeSha256(shadow.data(), shadow.size());
+        const uint32_t expectedCrc = titanhub::vhd::ComputeCrc32(shadow.data(), shadow.size());
+        TEST_ASSERT(ro != nullptr && ro->VerifyIntegrity(rep) && rep.overallValid &&
+                    titanhub::vhd::HashVirtualDisk(*ro, diskSha, diskCrc) &&
+                    diskSha == expectedSha && diskCrc == expectedCrc,
+                    std::string(rc.name) + ": reopened RO, VerifyIntegrity + bit-exact SHA-256 & CRC32 matched");
+    }
+
+    // 3. Dynamic VHD partial-sector write onto unallocated sector (bit=0) containing stale 0xDE disk bytes
+    {
+        fs::path vhdStale = tempDir / "vhd_stale_partial_rw.vhd";
+        std::string err;
+        TEST_ASSERT(titanhub::vhd::CreateEmptyVirtualDisk(vhdStale, titanhub::vhd::VirtualDiskFormat::VhdDynamic, 65536ULL, &err, 65536U),
+                    "Dynamic VHD created for stale-sector partial write test");
+        {
+            auto rw = titanhub::vhd::OpenVirtualDisk(vhdStale, &err, true);
+            uint8_t sec0[512]{};
+            std::memset(sec0, 0x11, sizeof(sec0));
+            TEST_ASSERT(rw != nullptr && rw->WriteBytes(0, sizeof(sec0), sec0), "Allocated block 0 sector 0");
+            rw->Close();
+        }
+        // Plant stale 0xDE directly into backing file at sector 1 payload (whose bitmap bit is still 0)
+        {
+            std::fstream f(vhdStale, std::ios::binary | std::ios::in | std::ios::out);
+            // Layout: [0..511] hdr, [512..1535] dyn, [1536..2047] BAT, [2048..2559] bitmap, [2560..] data
+            f.seekp(2560 + 512, std::ios::beg);
+            std::vector<uint8_t> stale(512, 0xDE);
+            f.write(reinterpret_cast<const char*>(stale.data()), static_cast<std::streamsize>(stale.size()));
+        }
+        {
+            auto rw = titanhub::vhd::OpenVirtualDisk(vhdStale, &err, true);
+            const char* slice = "CLEAN_SLICE";
+            TEST_ASSERT(rw != nullptr && rw->WriteBytes(512 + 20, 11, slice), "Partial write inside unallocated sector 1 succeeded");
+            std::vector<uint8_t> sec1(512, 0xAA);
+            TEST_ASSERT(rw != nullptr && rw->ReadBytes(512, 512, sec1.data()), "Readback of sector 1 succeeded");
+            bool untouchedZero = true;
+            for (size_t i = 0; i < 20; ++i) if (sec1[i] != 0) untouchedZero = false;
+            for (size_t i = 31; i < 512; ++i) if (sec1[i] != 0) untouchedZero = false;
+            TEST_ASSERT(untouchedZero && std::memcmp(sec1.data() + 20, slice, 11) == 0,
+                        "Dynamic VHD partial write zeroed stale 0xDE media bytes in previously unallocated sector");
+        }
+    }
+
+    // 4. Container security regressions for newly hardened parser invariants
+    {
+        std::string err;
+        // 4a. Directory rejected by OpenVirtualDisk and ProbeFile
+        TEST_ASSERT(titanhub::vhd::OpenVirtualDisk(tempDir, &err) == nullptr, "OpenVirtualDisk rejects directory path");
+        TEST_ASSERT(titanhub::DiskFormatDetector::ProbeFile(tempDir.string()).format == titanhub::FsFormat::Unknown,
+                    "DiskFormatDetector::ProbeFile rejects directory path");
+
+        // 4b. Fixed VHD with cookie at offset 0 ONLY (no trailing footer) rejected
+        std::vector<uint8_t> badFixedVhd(4096, 0);
+        titanhub::vhd::VhdFooter ff{};
+        std::memcpy(ff.cookie, titanhub::vhd::VHD_COOKIE_FOOTER, 8);
+        ff.dataOffset = 0xFFFFFFFFFFFFFFFFULL;
+        ff.currentSize = titanhub::vhd::SwapBe64(2048ULL);
+        ff.diskType = titanhub::vhd::SwapBe32(static_cast<uint32_t>(titanhub::vhd::VhdDiskType::Fixed));
+        std::memcpy(badFixedVhd.data(), &ff, sizeof(ff));
+        fs::path pBadFixed = tempDir / "fixed_at_zero.vhd";
+        WriteBytesToFile(pBadFixed, badFixedVhd);
+        TEST_ASSERT(titanhub::vhd::OpenVirtualDisk(pBadFixed, &err) == nullptr,
+                    "Fixed VHD without trailing EOF footer rejected cleanly");
+
+        // 4c. VDI with version == 0 and allocatedBlocks > totalBlocks rejected
+        std::vector<uint8_t> badVdi(8192, 0);
+        titanhub::vhd::VdiHeader vh{};
+        vh.signature = titanhub::vhd::VDI_IMAGE_SIGNATURE;
+        vh.version = 0U; // invalid v0!
+        vh.imageType = static_cast<uint32_t>(titanhub::vhd::VdiImageType::NormalDynamic);
+        vh.offsetBlocks = 512U; vh.offsetData = 4096U; vh.sectorSize = 512U;
+        vh.diskSize = 65536ULL; vh.blockSize = 65536U; vh.totalBlocks = 1U; vh.allocatedBlocks = 0U;
+        std::memcpy(badVdi.data(), &vh, sizeof(vh));
+        std::memset(badVdi.data() + 512, 0xFF, 4);
+        fs::path pBadVdiVer = tempDir / "vdi_bad_ver.vdi";
+        WriteBytesToFile(pBadVdiVer, badVdi);
+        TEST_ASSERT(titanhub::vhd::OpenVirtualDisk(pBadVdiVer, &err) == nullptr, "VDI rejects invalid version 0");
+
+        vh.version = titanhub::vhd::VDI_VERSION_1_1;
+        vh.allocatedBlocks = 500U; // > totalBlocks (1)!
+        std::memcpy(badVdi.data(), &vh, sizeof(vh));
+        fs::path pBadVdiAlloc = tempDir / "vdi_bad_alloc.vdi";
+        WriteBytesToFile(pBadVdiAlloc, badVdi);
+        TEST_ASSERT(titanhub::vhd::OpenVirtualDisk(pBadVdiAlloc, &err) == nullptr, "VDI rejects allocatedBlocks > totalBlocks");
+
+        // 4d. QCOW2 with L1 entry overlapping L1 table itself rejected
+        std::vector<uint8_t> badQcow(196608, 0);
+        titanhub::vhd::Qcow2Header qh{};
+        qh.magic = titanhub::vhd::SwapBe32(titanhub::vhd::QCOW2_MAGIC);
+        qh.version = titanhub::vhd::SwapBe32(3U);
+        qh.clusterBits = titanhub::vhd::SwapBe32(16U);
+        qh.size = titanhub::vhd::SwapBe64(1048576ULL);
+        qh.l1Size = titanhub::vhd::SwapBe32(1U);
+        qh.l1TableOffset = titanhub::vhd::SwapBe64(65536ULL);
+        std::memcpy(badQcow.data(), &qh, sizeof(qh));
+        const uint64_t selfL1 = titanhub::vhd::SwapBe64(65536ULL | titanhub::vhd::QCOW2_OFLAG_COPIED);
+        std::memcpy(badQcow.data() + 65536, &selfL1, 8);
+        fs::path pBadQcow = tempDir / "qcow2_l1_self_overlap.qcow2";
+        WriteBytesToFile(pBadQcow, badQcow);
+        TEST_ASSERT(titanhub::vhd::OpenVirtualDisk(pBadQcow, &err) == nullptr,
+                    "QCOW2 rejects L1 entry pointing to L1 table itself");
+
+        // 4e. VMDK with GD entry overlapping GD itself rejected
+        std::vector<uint8_t> badVmdk(16384, 0);
+        titanhub::vhd::VmdkSparseHeader mh{};
+        mh.magicNumber = titanhub::vhd::VMDK_SPARSE_MAGIC;
+        mh.version = 1U; mh.capacity = 2048ULL; mh.grainSize = 128ULL;
+        mh.numGTEsPerGT = 512U; mh.gdOffset = 4ULL;
+        std::memcpy(badVmdk.data(), &mh, sizeof(mh));
+        const uint32_t selfGt = 4U; // Points straight back to GD at sector 4!
+        std::memcpy(badVmdk.data() + 4 * 512, &selfGt, 4);
+        fs::path pBadVmdk = tempDir / "vmdk_gd_self_overlap.vmdk";
+        WriteBytesToFile(pBadVmdk, badVmdk);
+        TEST_ASSERT(titanhub::vhd::OpenVirtualDisk(pBadVmdk, &err) == nullptr,
+                    "VMDK rejects GD entry overlapping Grain Directory");
+    }
+
+    // 5. FULL 6-CONTAINER CHAINED CONVERSION: Raw -> QCOW2 -> VHDX -> VDI -> VMDK -> VHD -> Raw
+    //    proving bit-exact SHA-256 & IEEE 802.3 CRC32 parity across every single hop on a 7-partition GPT image!
+    {
+        std::vector<GoldenPartitionSpec> specs;
+        std::vector<uint8_t> sourceRaw = BuildGoldenGpt7FsRawDisk(specs);
+
+        // Enrich source image with deterministic non-zero PRNG payload blocks inside partition slack
+        // while keeping unallocated disk area [3648..8158) largely sparse zeros to exercise sparse holes!
+        std::mt19937 rng(0x20261203U);
+        for (size_t i = 0; i < specs.size(); ++i) {
+            const size_t dataOff = static_cast<size_t>(specs[i].firstLba * 512ULL) + 0x28000U;
+            for (size_t b = 0; b < 4096U; ++b) {
+                sourceRaw[dataOff + b] = static_cast<uint8_t>(rng() & 0xFFU);
+            }
+        }
+
+        const auto srcSha256 = titanhub::vhd::ComputeSha256(sourceRaw.data(), sourceRaw.size());
+        const uint32_t srcCrc32 = titanhub::vhd::ComputeCrc32(sourceRaw.data(), sourceRaw.size());
+        const std::string srcShaHex = titanhub::vhd::Sha256ToHex(srcSha256);
+
+        fs::path hop0Raw  = tempDir / "chain_0_source.raw";
+        fs::path hop1Qcow = tempDir / "chain_1.qcow2";
+        fs::path hop2Vhdx = tempDir / "chain_2.vhdx";
+        fs::path hop3Vdi  = tempDir / "chain_3.vdi";
+        fs::path hop4Vmdk = tempDir / "chain_4.vmdk";
+        fs::path hop5Vhd  = tempDir / "chain_5.vhd";
+        fs::path hop6Raw  = tempDir / "chain_6_roundtrip.raw";
+        fs::path hop7Fix  = tempDir / "chain_7_fixed.vhd";
+        WriteBytesToFile(hop0Raw, sourceRaw);
+
+        struct ChainHop {
+            const char*                      label;
+            fs::path                         src;
+            fs::path                         dst;
+            titanhub::vhd::VirtualDiskFormat dstFormat;
+            uint32_t                         blockSz;
+        };
+        const std::vector<ChainHop> hops = {
+            {"Hop 1 (Raw -> QCOW2)",       hop0Raw,  hop1Qcow, titanhub::vhd::VirtualDiskFormat::Qcow2,       65536U},
+            {"Hop 2 (QCOW2 -> VHDX)",      hop1Qcow, hop2Vhdx, titanhub::vhd::VirtualDiskFormat::VhdxDynamic, 1048576U},
+            {"Hop 3 (VHDX -> VDI)",        hop2Vhdx, hop3Vdi,  titanhub::vhd::VirtualDiskFormat::VdiDynamic,  65536U},
+            {"Hop 4 (VDI -> VMDK)",        hop3Vdi,  hop4Vmdk, titanhub::vhd::VirtualDiskFormat::VmdkSparse,  65536U},
+            {"Hop 5 (VMDK -> VHD Dyn)",    hop4Vmdk, hop5Vhd,  titanhub::vhd::VirtualDiskFormat::VhdDynamic,  65536U},
+            {"Hop 6 (VHD Dyn -> Raw)",     hop5Vhd,  hop6Raw,  titanhub::vhd::VirtualDiskFormat::RawImage,    0U},
+            {"Hop 7 (VHD Dyn -> VHD Fix)", hop5Vhd,  hop7Fix,  titanhub::vhd::VirtualDiskFormat::VhdFixed,    0U}
+        };
+
+        for (const auto& hop : hops) {
+            std::string err;
+            TEST_ASSERT(titanhub::vhd::ConvertVirtualDisk(hop.src, hop.dst, hop.dstFormat, &err, hop.blockSz),
+                        std::string(hop.label) + ": ConvertVirtualDisk succeeded");
+
+            auto d = titanhub::vhd::OpenVirtualDisk(hop.dst, &err, false);
+            TEST_ASSERT(d != nullptr && d->GetFormat() == hop.dstFormat && d->GetVirtualSize() == sourceRaw.size(),
+                        std::string(hop.label) + ": container format and 4 MiB virtual capacity exact");
+            if (!d) continue;
+
+            titanhub::vhd::DiskIntegrityReport rep{};
+            TEST_ASSERT(d->VerifyIntegrity(rep) && rep.overallValid &&
+                        rep.partitionTable.isGpt &&
+                        rep.partitionTable.gptHeaderCrc32Valid &&
+                        rep.partitionTable.gptEntriesCrc32Valid &&
+                        rep.partitionTable.partitions.size() == 7U,
+                        std::string(hop.label) + ": VerifyIntegrity + all 7 GPT partitions intact");
+
+            std::array<uint8_t, 32> hopSha{};
+            uint32_t hopCrc = 0;
+            TEST_ASSERT(titanhub::vhd::HashVirtualDisk(*d, hopSha, hopCrc) &&
+                        hopSha == srcSha256 && hopCrc == srcCrc32,
+                        std::string(hop.label) + ": bit-exact SHA-256 (" + srcShaHex.substr(0, 16) + "...) & CRC32 parity matched");
+        }
+
+        // Verify sparse containers stayed smaller than full 4 MiB virtual size due to sparse hole skipping
+        TEST_ASSERT(fs::file_size(hop1Qcow) < sourceRaw.size(), "Chained QCOW2 preserved sparse zero holes (< 4 MiB)");
+        TEST_ASSERT(fs::file_size(hop3Vdi) < sourceRaw.size(),  "Chained VDI preserved sparse zero holes (< 4 MiB)");
+        TEST_ASSERT(fs::file_size(hop4Vmdk) < sourceRaw.size(), "Chained VMDK preserved sparse zero holes (< 4 MiB)");
+        TEST_ASSERT(fs::file_size(hop5Vhd) < sourceRaw.size(),  "Chained Dynamic VHD preserved sparse zero holes (< 4 MiB)");
+
+        // Final full-file byte-for-byte equality of hop6_roundtrip.raw == hop0_source.raw
+        std::vector<uint8_t> finalRaw(sourceRaw.size(), 0);
+        std::ifstream fin(hop6Raw, std::ios::binary);
+        fin.read(reinterpret_cast<char*>(finalRaw.data()), static_cast<std::streamsize>(finalRaw.size()));
+        TEST_ASSERT(fin.gcount() == static_cast<std::streamsize>(sourceRaw.size()) &&
+                    fs::file_size(hop6Raw) == sourceRaw.size() &&
+                    finalRaw == sourceRaw,
+                    "Full 6-container chained conversion (Raw->QCOW2->VHDX->VDI->VMDK->VHD->Raw) is 100% bit-exact");
+    }
+
+    fs::remove_all(tempDir);
+}
+
+void TestWave11DeterministicPrng480FuzzSuite() {
+    std::cout << "\n=== TestWave11DeterministicPrng480FuzzSuite ===\n";
+    fs::path tempDir = fs::temp_directory_path() / "titanhub_tests" / "wave11_fuzz480";
+    fs::create_directories(tempDir);
+
+    std::mt19937 rng(0x54495441U); // "TITA" deterministic seed
+    auto randBytes = [&](size_t sz) {
+        std::vector<uint8_t> b(sz);
+        for (auto& x : b) x = static_cast<uint8_t>(rng() & 0xFFU);
+        return b;
+    };
+    auto mutateInPlace = [&](std::vector<uint8_t>& buf, int flips) {
+        if (buf.empty()) return;
+        for (int k = 0; k < flips; ++k) {
+            const size_t idx = rng() % buf.size();
+            const uint32_t mode = rng() % 4U;
+            if (mode == 0U) buf[idx] ^= static_cast<uint8_t>(1U << (rng() % 8U));
+            else if (mode == 1U) buf[idx] = 0x00U;
+            else if (mode == 2U) buf[idx] = 0xFFU;
+            else buf[idx] = static_cast<uint8_t>(rng() & 0xFFU);
+        }
+    };
+
+    uint32_t totalFuzzCases = 0;
+
+    // ------------------------------------------------------------------------
+    // Category A: 180 Container Fuzz Buffers (30 each across Raw, VHD, VHDX, VDI, VMDK, QCOW2)
+    // ------------------------------------------------------------------------
+    {
+        // Build small valid seed templates for structure-aware mutation across all 6 containers
+        std::vector<uint8_t> seedRaw(16384, 0);
+        seedRaw[510] = 0x55; seedRaw[511] = 0xAA;
+
+        auto makeSeedFile = [&](const char* name, titanhub::vhd::VirtualDiskFormat fmt, uint64_t vsz, uint32_t bsz) {
+            fs::path sp = tempDir / name;
+            std::string e;
+            (void)titanhub::vhd::CreateEmptyVirtualDisk(sp, fmt, vsz, &e, bsz);
+            if (auto rw = titanhub::vhd::OpenVirtualDisk(sp, &e, true)) {
+                (void)rw->WriteBytes(0, 512, seedRaw.data());
+                rw->Close();
+            }
+            std::vector<uint8_t> out;
+            {
+                std::ifstream in(sp, std::ios::binary | std::ios::ate);
+                const std::streampos pos = in.tellg();
+                if (pos > 0) {
+                    const auto sz = static_cast<size_t>(pos);
+                    in.seekg(0, std::ios::beg);
+                    out.resize(sz);
+                    in.read(reinterpret_cast<char*>(out.data()), static_cast<std::streamsize>(sz));
+                }
+            }
+            fs::remove(sp);
+            return out;
+        };
+
+        const std::vector<std::tuple<const char*, const char*, std::vector<uint8_t>>> templates = {
+            {"Raw",   ".raw",   seedRaw},
+            {"VHD",   ".vhd",   makeSeedFile("seed.vhd",   titanhub::vhd::VirtualDiskFormat::VhdDynamic,  65536ULL, 65536U)},
+            {"VHDX",  ".vhdx",  makeSeedFile("seed.vhdx",  titanhub::vhd::VirtualDiskFormat::VhdxDynamic, 1048576ULL, 1048576U)},
+            {"VDI",   ".vdi",   makeSeedFile("seed.vdi",   titanhub::vhd::VirtualDiskFormat::VdiDynamic,  65536ULL, 65536U)},
+            {"VMDK",  ".vmdk",  makeSeedFile("seed.vmdk",  titanhub::vhd::VirtualDiskFormat::VmdkSparse,  65536ULL, 4096U)},
+            {"QCOW2", ".qcow2", makeSeedFile("seed.qcow2", titanhub::vhd::VirtualDiskFormat::Qcow2,       65536ULL, 4096U)}
+        };
+
+        uint32_t containerCases = 0;
+        for (const auto& [name, ext, tmpl] : templates) {
+            for (int iter = 0; iter < 30; ++iter) {
+                std::vector<uint8_t> blob;
+                if (iter < 18) {
+                    // Structure-aware mutation of valid container headers/BAT/L1-L2/GD-GT
+                    blob = tmpl;
+                    if (iter % 5 == 0 && blob.size() > 64) {
+                        // Random truncation at header/table boundary
+                        const size_t cut = (rng() % std::min<size_t>(blob.size(), 8192U)) + 1U;
+                        blob.resize(cut);
+                    }
+                    // Mutate critical metadata zone (first 4 KiB and/or last 1 KiB) + targeted bit-flips
+                    const size_t headZone = std::min<size_t>(blob.size(), 4096U);
+                    for (int f = 0; f < 8; ++f) {
+                        blob[rng() % headZone] = static_cast<uint8_t>(rng() & 0xFFU);
+                    }
+                    mutateInPlace(blob, 6);
+                    if (blob.size() > 512) {
+                        for (int f = 0; f < 4; ++f) {
+                            blob[blob.size() - 512U + (rng() % 512U)] ^= static_cast<uint8_t>(rng() & 0xFFU);
+                        }
+                    }
+                    // For VHDX, also mutate region table (0x30000), BAT (0x100000), and metadata (0x200000)
+                    if (std::string_view(ext) == ".vhdx" && blob.size() >= 0x202000U) {
+                        blob[0x30000U + (rng() % 256U)] ^= static_cast<uint8_t>(rng() & 0xFFU);
+                        blob[0x100000U + (rng() % 64U)] ^= static_cast<uint8_t>(rng() & 0xFFU);
+                        blob[0x200000U + (rng() % 256U)] ^= static_cast<uint8_t>(rng() & 0xFFU);
+                    }
+                } else if (iter < 24 && std::string_view(ext) == ".vmdk") {
+                    // Mutate VMDK flat text descriptors (unsafe paths, overflow offsets, huge sectors)
+                    std::string desc = "# Disk DescriptorFile\nRW ";
+                    desc += std::to_string(rng() * 1000000ULL);
+                    desc += (iter % 2 == 0) ? " FLAT \"../escape.raw\" " : " FLAT \"missing.raw\" ";
+                    desc += std::to_string(rng() * 1000000ULL) + "\n";
+                    blob.assign(desc.begin(), desc.end());
+                } else {
+                    // Pure PRNG noise with injected container magic prefix
+                    const size_t sz = (rng() % 8192U) + 1U;
+                    blob = randBytes(sz);
+                    if (std::string_view(ext) == ".vhd" && sz >= 512) {
+                        std::memcpy(blob.data() + sz - 512, titanhub::vhd::VHD_COOKIE_FOOTER, 8);
+                    } else if (std::string_view(ext) == ".vhdx" && sz >= 8) {
+                        std::memcpy(blob.data(), titanhub::vhd::VHDX_FILE_IDENTIFIER, 8);
+                    } else if (std::string_view(ext) == ".vdi" && sz >= 0x44) {
+                        uint32_t sig = titanhub::vhd::VDI_IMAGE_SIGNATURE;
+                        std::memcpy(blob.data() + 0x40, &sig, 4);
+                    } else if (std::string_view(ext) == ".vmdk" && sz >= 4) {
+                        uint32_t sig = titanhub::vhd::VMDK_SPARSE_MAGIC;
+                        std::memcpy(blob.data(), &sig, 4);
+                    } else if (std::string_view(ext) == ".qcow2" && sz >= 4) {
+                        uint32_t sig = titanhub::vhd::SwapBe32(titanhub::vhd::QCOW2_MAGIC);
+                        std::memcpy(blob.data(), &sig, 4);
+                    }
+                }
+
+                fs::path fp = tempDir / (std::string("c_") + name + "_" + std::to_string(iter) + ext);
+                WriteBytesToFile(fp, blob);
+                std::string err;
+                auto d = titanhub::vhd::OpenVirtualDisk(fp, &err, false);
+                if (d) {
+                    uint8_t scratch[529]{};
+                    (void)d->ReadBytes(0, sizeof(scratch), scratch);
+                    (void)d->ReadBytes(d->GetVirtualSize() > 17 ? (d->GetVirtualSize() - 17ULL) : 0ULL, sizeof(scratch), scratch);
+                    (void)d->ReadBytes(std::numeric_limits<uint64_t>::max(), 16, scratch);
+                    (void)d->WriteBytes(0, 16, scratch); // Must cleanly reject RO write
+                    titanhub::vhd::DiskIntegrityReport rep{};
+                    (void)d->VerifyIntegrity(rep);
+                    d->Close();
+                }
+                d.reset();
+                fs::remove(fp);
+                ++containerCases;
+                ++totalFuzzCases;
+            }
+        }
+        TEST_ASSERT(containerCases == 180U, "Fuzz Category A: 180 container header/BAT/L1-L2/GD-GT fuzz buffers survived cleanly");
+    }
+
+    // ------------------------------------------------------------------------
+    // Category B: 100 Partition Table Fuzz Buffers (GPT, Backup-GPT, MBR/EBR chains, Hybrid GPT/MBR)
+    // ------------------------------------------------------------------------
+    {
+        std::vector<GoldenPartitionSpec> specs;
+        const std::vector<uint8_t> gptSeed = BuildGoldenGpt7FsRawDisk(specs);
+        // Compact 128 KiB GPT/MBR/EBR fuzz arena (256 sectors)
+        std::vector<uint8_t> compactGpt(131072, 0);
+        std::memcpy(compactGpt.data(), gptSeed.data(), 34U * 512U);
+        std::memcpy(compactGpt.data() + (256U - 33U) * 512U, gptSeed.data() + (8192U - 33U) * 512U, 33U * 512U);
+
+        std::vector<uint8_t> compactMbrEbr(131072, 0);
+        compactMbrEbr[510] = 0x55; compactMbrEbr[511] = 0xAA;
+        compactMbrEbr[446 + 4] = 0x0FU;
+        uint32_t extStart = 16U, extLen = 200U;
+        std::memcpy(compactMbrEbr.data() + 446 + 8, &extStart, 4);
+        std::memcpy(compactMbrEbr.data() + 446 + 12, &extLen, 4);
+        for (uint32_t k = 0; k < 6U; ++k) {
+            const size_t eOff = static_cast<size_t>(extStart + k * 24U) * 512U;
+            compactMbrEbr[eOff + 510] = 0x55; compactMbrEbr[eOff + 511] = 0xAA;
+            compactMbrEbr[eOff + 446 + 4] = 0x83U;
+            uint32_t rStart = 2U, rLen = 16U;
+            std::memcpy(compactMbrEbr.data() + eOff + 446 + 8, &rStart, 4);
+            std::memcpy(compactMbrEbr.data() + eOff + 446 + 12, &rLen, 4);
+            if (k + 1U < 6U) {
+                compactMbrEbr[eOff + 462 + 4] = 0x05U;
+                uint32_t nRel = (k + 1U) * 24U;
+                uint32_t nLen = 24U;
+                std::memcpy(compactMbrEbr.data() + eOff + 462 + 8, &nRel, 4);
+                std::memcpy(compactMbrEbr.data() + eOff + 462 + 12, &nLen, 4);
+            }
+        }
+
+        uint32_t ptCases = 0;
+        for (int iter = 0; iter < 100; ++iter) {
+            std::vector<uint8_t> img;
+            if (iter < 25) {
+                // Primary GPT mutations
+                img = compactGpt;
+                for (int f = 0; f < 10; ++f) img[512U + (rng() % 1024U)] ^= static_cast<uint8_t>(rng() & 0xFFU);
+            } else if (iter < 50) {
+                // Primary wiped + Backup GPT mutations
+                img = compactGpt;
+                std::memset(img.data() + 512, 0, 512);
+                const size_t bakBase = (256U - 33U) * 512U;
+                for (int f = 0; f < 12; ++f) img[bakBase + (rng() % (33U * 512U))] ^= static_cast<uint8_t>(rng() & 0xFFU);
+            } else if (iter < 75) {
+                // MBR + EBR chain mutations (cycles, wild links, bad CHS, overlaps)
+                img = compactMbrEbr;
+                for (int f = 0; f < 16; ++f) {
+                    const size_t ebrPick = (rng() % 7U);
+                    const size_t base = (ebrPick == 0U) ? 0U : static_cast<size_t>(extStart + (ebrPick - 1U) * 24U) * 512U;
+                    img[base + 446U + (rng() % 66U)] = static_cast<uint8_t>(rng() & 0xFFU);
+                }
+            } else {
+                // Hybrid GPT/MBR chaotic combinations
+                img = compactGpt;
+                for (int f = 0; f < 14; ++f) img[446U + (rng() % 64U)] = static_cast<uint8_t>(rng() & 0xFFU);
+                img[446U + (rng() % 4U) * 16U + 4U] = 0xEEU; // Ensure 0xEE stays present
+                for (int f = 0; f < 8; ++f) img[512U + (rng() % 512U)] ^= static_cast<uint8_t>(rng() & 0xFFU);
+            }
+
+            fs::path fp = tempDir / ("pt_" + std::to_string(iter) + ".raw");
+            WriteBytesToFile(fp, img);
+            auto d = titanhub::vhd::OpenVirtualDisk(fp);
+            if (d) {
+                titanhub::vhd::DiskIntegrityReport rep{};
+                (void)d->VerifyIntegrity(rep);
+                d->Close();
+            }
+            d.reset();
+            fs::remove(fp);
+            ++ptCases;
+            ++totalFuzzCases;
+        }
+        TEST_ASSERT(ptCases == 100U, "Fuzz Category B: 100 GPT/Backup-GPT/MBR/EBR/Hybrid partition fuzz buffers survived cleanly");
+    }
+
+    // ------------------------------------------------------------------------
+    // Category C: 100 Filesystem Detector (All 7 Titan FS + Legacy FS) & Compression Fuzz Buffers
+    // ------------------------------------------------------------------------
+    {
+        // Specific regression test for LZ4 DecompressLZ4 unsigned underflow (opEnd - op < s)
+        {
+            std::vector<uint8_t> maliciousLz4 = {0xF0U, 0xFFU, 0xFFU, 0x00U, 'A', 'B', 'C'};
+            std::vector<uint8_t> smallDst(16, 0);
+            TEST_ASSERT(!titanhub::CompressionEngine::DecompressLZ4(maliciousLz4, smallDst),
+                        "LZ4 DecompressLZ4 rejects litLen extension byte > remaining dst without unsigned underflow");
+
+            std::vector<uint8_t> maliciousMatchLz4 = {0x1FU, 'A', 0x01U, 0x00U, 0xFFU, 0x00U};
+            TEST_ASSERT(!titanhub::CompressionEngine::DecompressLZ4(maliciousMatchLz4, smallDst),
+                        "LZ4 DecompressLZ4 rejects matchLen extension byte > remaining dst without unsigned underflow");
+        }
+
+        // Specific regression test for Big-Endian ZFS Uberblock version decoding
+        {
+            std::vector<uint8_t> beZfs(4096, 0);
+            const uint64_t beMagic = titanhub::vhd::SwapBe64(0x00bab10cULL);
+            const uint64_t beVer = titanhub::vhd::SwapBe64(5000ULL);
+            std::memcpy(beZfs.data() + 512, &beMagic, 8);
+            std::memcpy(beZfs.data() + 520, &beVer, 8);
+            const auto probe = titanhub::DiskFormatDetector::ProbeBuffer(beZfs);
+            TEST_ASSERT(probe.format == titanhub::FsFormat::ZFS && probe.versionDetail == "ZFS (SPA v5000)",
+                        "Big-Endian ZFS Uberblock SPA version decoded accurately");
+        }
+
+        static constexpr size_t kBoundarySizes[] = {
+            0U, 1U, 15U, 511U, 512U, 513U, 0x400U, 0x404U, 0x43FU, 0x440U, 0x478U,
+            0x7FFU, 0x800U, 0x1000U, 0x1400U, 0x147EU, 0x8028U, 0x10048U, 0x10FFFU, 0x11000U, 0x20010U
+        };
+        uint32_t fsCases = 0;
+        for (int iter = 0; iter < 100; ++iter) {
+            const size_t sz = (iter < 60)
+                ? kBoundarySizes[static_cast<size_t>(iter) % (sizeof(kBoundarySizes) / sizeof(kBoundarySizes[0]))]
+                : ((rng() % 70000U) + 512U);
+            std::vector<uint8_t> buf = randBytes(sz);
+
+            // Inject each of the 7 Titan FS signatures + other FS signatures into random/boundary buffers
+            switch (iter % 10) {
+                case 0: // Ext4 + METADATA_CSUM
+                    if (sz >= 0x43A) { uint16_t m = 0xEF53U; std::memcpy(buf.data() + 0x438, &m, 2); }
+                    if (sz >= 0x468) { uint32_t r = 0x0400U; std::memcpy(buf.data() + 0x464, &r, 4); }
+                    break;
+                case 1: // XFS v5
+                    if (sz >= 4) std::memcpy(buf.data(), "XFSB", 4);
+                    if (sz >= 104) { uint16_t v = titanhub::vhd::SwapBe16(0xB4A5U); std::memcpy(buf.data() + 100, &v, 2); }
+                    break;
+                case 2: // F2FS primary / backup
+                    if (sz >= 0x404) { uint32_t m = 0xF2F52010U; std::memcpy(buf.data() + 0x400, &m, 4); }
+                    if (sz >= 0x1404 && (iter & 1)) { uint32_t m = 0xF2F52010U; std::memcpy(buf.data() + 0x1400, &m, 4); }
+                    break;
+                case 3: // NTFS
+                    if (sz >= 11) std::memcpy(buf.data() + 3, "NTFS    ", 8);
+                    break;
+                case 4: // Btrfs
+                    if (sz >= 0x10048) std::memcpy(buf.data() + 0x10040, "_BHRfS_M", 8);
+                    break;
+                case 5: // ReFS
+                    if (sz >= 7) std::memcpy(buf.data() + 3, "ReFS", 4);
+                    break;
+                case 6: // ZFS LE/BE uberblock or spa_version
+                    if (sz >= 520) {
+                        uint64_t m = (iter & 1) ? 0x00bab10cULL : 0x0cb1ba0000000000ULL;
+                        std::memcpy(buf.data() + 512, &m, 8);
+                    }
+                    break;
+                case 7: // FAT32 / exFAT / BitLocker
+                    if (sz >= 0x5A) std::memcpy(buf.data() + 0x52, "FAT32   ", 8);
+                    break;
+                case 8: // ISO9660 / UDF / APFS / HFS+
+                    if (sz >= 0x8006) std::memcpy(buf.data() + 0x8001, "CD001", 5);
+                    else if (sz >= 0x24) std::memcpy(buf.data() + 0x20, "NXSB", 4);
+                    break;
+                default: // Pure random
+                    break;
+            }
+
+            (void)titanhub::DiskFormatDetector::ProbeBuffer(buf);
+
+            // Also fuzz LZ4 & RLE decompression on slices of the same buffer
+            const size_t compLen = std::min<size_t>(buf.size(), 512U);
+            std::vector<uint8_t> decompDst((rng() % 512U) + 1U, 0);
+            (void)titanhub::CompressionEngine::DecompressLZ4(std::span<const uint8_t>(buf.data(), compLen), decompDst);
+            (void)titanhub::CompressionEngine::DecompressRLE(std::span<const uint8_t>(buf.data(), compLen), decompDst);
+
+            ++fsCases;
+            ++totalFuzzCases;
+        }
+        TEST_ASSERT(fsCases == 100U, "Fuzz Category C: 100 7-FS detector & LZ4/RLE compression fuzz buffers survived cleanly");
+    }
+
+    // ------------------------------------------------------------------------
+    // Category D: 100 IPC Wire Framing & Message Parser Fuzz Buffers + Targeted Regressions
+    // ------------------------------------------------------------------------
+    {
+        // Targeted IPC parser security regressions
+        {
+            // Key-inside-string injection: "note" contains fake \"drive\":\"EVIL:\"
+            const std::string injectedJson =
+                "{\"mounts\":[{\"note\":\"see \\\"drive\\\":\\\"EVIL:\\\"\",\"drive\":\"Z:\",\"device\":\"C:\\\\ok.img\",\"totalBytes\":4096}]}";
+            std::vector<titanhub::VolumeInfo> mounts;
+            titanhub::MultiEngineIpcManager::ParseMountsJson(injectedJson, titanhub::FsFormat::Ext4, mounts);
+            TEST_ASSERT(mounts.size() == 1U && mounts[0].mountedDriveLetter == "Z:" && mounts[0].totalBytes == 4096ULL,
+                        "IPC JSON parser ignores keys embedded inside string values (quote-aware)");
+
+            // Strict numeric delimiter check: "totalBytes":123abc rejected to 0
+            const std::string badNumJson = "{\"drive\":\"Q:\",\"device\":\"a.img\",\"totalBytes\":123abc}";
+            std::vector<titanhub::VolumeInfo> badNumMounts;
+            titanhub::MultiEngineIpcManager::ParseMountsJson(badNumJson, titanhub::FsFormat::XFS, badNumMounts);
+            TEST_ASSERT(badNumMounts.size() == 1U && badNumMounts[0].totalBytes == 0ULL,
+                        "IPC JSON parser rejects trailing non-delimiter garbage on numeric fields");
+
+            // Subvol key-inside-string injection: name contains "\"isSnapshot\":true" while real field is false
+            const std::string subvolInject =
+                "{\"subvolumes\":[{\"drive\":\"B:\",\"id\":256,\"name\":\"\\\"isSnapshot\\\":true\",\"isSnapshot\":false}]}";
+            std::vector<titanhub::SubvolSnapshotEntry> subvols;
+            titanhub::MultiEngineIpcManager::ParseSubvolumesResponse(subvolInject, titanhub::FsFormat::Btrfs, subvols);
+            TEST_ASSERT(subvols.size() == 1U && !subvols[0].isSnapshot && subvols[0].id == 256ULL,
+                        "IPC subvolume parser is immune to isSnapshot injection inside name string");
+
+            // Whitespace before colon in mountCount
+            TEST_ASSERT(titanhub::MultiEngineIpcManager::ParseServiceMountCount("{\"mountCount\" : 9}") == 9U,
+                        "ParseServiceMountCount handles optional whitespace before colon");
+
+            // O(N^2) leading-space DoS regression & MAX_PARSED_IPC_ENTRIES cap enforcement
+            const std::string hugeSpaces = std::string(60000U, ' ') + "R: -> C:\\fast.img\n";
+            std::vector<titanhub::VolumeInfo> fastMounts;
+            titanhub::MultiEngineIpcManager::ParseMountsResponse(hugeSpaces, titanhub::FsFormat::ReFS, fastMounts);
+            TEST_ASSERT(fastMounts.size() == 1U && fastMounts[0].mountedDriveLetter == "R:",
+                        "ParseMountsResponse trims 60,000 leading spaces in O(N) cleanly");
+
+            std::string floodJson;
+            floodJson.reserve(100000U);
+            floodJson.push_back('[');
+            for (int k = 0; k < 5000; ++k) {
+                if (k > 0) floodJson.push_back(',');
+                floodJson += "{\"drive\":\"D:\"}";
+            }
+            floodJson.push_back(']');
+            std::vector<titanhub::VolumeInfo> cappedMounts;
+            titanhub::MultiEngineIpcManager::ParseMountsJson(floodJson, titanhub::FsFormat::F2FS, cappedMounts);
+            TEST_ASSERT(cappedMounts.size() == titanhub::MultiEngineIpcManager::MAX_PARSED_IPC_ENTRIES,
+                        "IPC JSON mount parser enforces MAX_PARSED_IPC_ENTRIES (4096) anti-amplification cap");
+        }
+
+        const auto& specs = titanhub::MultiEngineIpcManager::GetServiceSpecs();
+        uint32_t ipcCases = 0;
+        for (int iter = 0; iter < 100; ++iter) {
+            const auto& spec = specs[static_cast<size_t>(iter) % specs.size()];
+            const size_t sz = (iter < 20) ? static_cast<size_t>(iter) : ((rng() % 4096U) + 1U);
+            std::vector<uint8_t> frame = randBytes(sz);
+
+            // Inject valid magic on half of cases with mutated payloadLength (0, exact, +1, >1MiB, UINT32_MAX)
+            if (iter % 2 == 0 && frame.size() >= sizeof(titanhub::IpcRequestHeader)) {
+                titanhub::IpcRequestHeader hdr{};
+                hdr.magic = spec.magic;
+                hdr.command = static_cast<uint32_t>(rng());
+                const uint32_t mode = static_cast<uint32_t>(iter % 5);
+                if (mode == 0U) hdr.payloadLength = static_cast<uint32_t>(frame.size() - sizeof(hdr));
+                else if (mode == 1U) hdr.payloadLength = titanhub::MultiEngineIpcManager::MAX_IPC_PAYLOAD_BYTES + 1U;
+                else if (mode == 2U) hdr.payloadLength = 0xFFFFFFFFU;
+                else if (mode == 3U) hdr.payloadLength = static_cast<uint32_t>(frame.size());
+                else hdr.payloadLength = 0U;
+                std::memcpy(frame.data(), &hdr, sizeof(hdr));
+            }
+
+            uint32_t outCmd = 0, outStatus = 0;
+            std::string outPayload;
+            (void)titanhub::MultiEngineIpcManager::DecodeRequestFrame(frame, spec.magic, outCmd, outPayload);
+            (void)titanhub::MultiEngineIpcManager::DecodeResponseFrame(frame, spec.magic, outStatus, outPayload);
+
+            // Construct mutated text/JSON/escaped payloads for IPC message parsers
+            std::string msg(reinterpret_cast<const char*>(frame.data()), frame.size());
+            if (iter % 4 == 0) {
+                msg = "{\"" + msg + "\\\"drive\\\":\\\"X:\\\",{\"drive\":\"Y:\",\"totalBytes\":999999999999999999999999}";
+            } else if (iter % 4 == 1) {
+                msg = std::string(64, '{') + "\"name\":\"a\\\\\\\"b\",\"isSnapshot\":true" + std::string(32, '\\');
+            } else if (iter % 4 == 2) {
+                msg = "NAME USED AVAIL REFER MOUNTPOINT\n" + msg + "\nX: -> " + msg;
+            }
+            std::vector<titanhub::VolumeInfo> vOut;
+            std::vector<titanhub::SubvolSnapshotEntry> sOut;
+            titanhub::MultiEngineIpcManager::ParseMountsResponse(msg, spec.format, vOut);
+            titanhub::MultiEngineIpcManager::ParseSubvolumesResponse(msg, spec.format, sOut);
+            (void)titanhub::MultiEngineIpcManager::ParseServiceMountCount(msg);
+            (void)titanhub::MultiEngineIpcManager::IsMountSuccessResponse(msg);
+            (void)titanhub::MultiEngineIpcManager::IsUnmountSuccessResponse(msg);
+
+            ++ipcCases;
+            ++totalFuzzCases;
+        }
+        TEST_ASSERT(ipcCases == 100U, "Fuzz Category D: 100 IPC wire-framing & message-parsing fuzz buffers survived cleanly");
+    }
+
+    TEST_ASSERT(totalFuzzCases >= 480U, "Total deterministic PRNG fuzz suite executed 480 buffers across all subsystems");
+    fs::remove_all(tempDir);
+}
+
 int main(int argc, char* argv[]) {
     if (argc == 3 && std::string(argv[1]) == "--write-golden-dir") {
         fs::path outDir(argv[2]);
@@ -3571,6 +4614,9 @@ int main(int argc, char* argv[]) {
     TestWave8CastagnoliCrc32cAndDeepFsDetector();
     TestWave8ContainerMalformedOverflowAndCorruptionSuite();
     TestWave8DynamicGrowingMultiClusterReadWriteIntegrity();
+    TestWave11MbrEbrAndHybridGptHardening();
+    TestWave11All6ContainersRandomIoSparseAndChainedConversion();
+    TestWave11DeterministicPrng480FuzzSuite();
 
     std::error_code ec;
     fs::remove_all(fs::temp_directory_path() / "titanhub_tests", ec);

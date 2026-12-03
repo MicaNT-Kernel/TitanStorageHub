@@ -58,6 +58,7 @@ public:
     static constexpr uint32_t MAX_IPC_PAYLOAD_BYTES = 1U * 1024U * 1024U; // 1 MiB
     static constexpr uint32_t CMD_UNSUPPORTED       = 0xFFFFFFFFU;
     static constexpr uint32_t MAX_TIMEOUT_MS        = 30000U;
+    static constexpr size_t   MAX_PARSED_IPC_ENTRIES = 4096U;
 
     struct ServiceIpcSpec {
         FsFormat       format;
@@ -281,92 +282,177 @@ public:
                IsPlainTextOkResponse(resp);
     }
 
-    static uint32_t ParseServiceMountCount(std::string_view resp) noexcept {
-        auto parseAfter = [&](std::string_view token, uint32_t& outVal) -> bool {
-            const size_t pos = resp.find(token);
-            if (pos == std::string_view::npos) return false;
-            const char* p = resp.data() + pos + token.size();
-            const char* end = resp.data() + resp.size();
-            while (p < end && (*p == ' ' || *p == '\t')) ++p;
-            if (p >= end) return false;
-            uint32_t val = 0;
-            if (std::from_chars(p, end, val).ec == std::errc{}) {
-                outVal = val;
+    static bool IsJsonDelimiter(char c) noexcept {
+        return c == ',' || c == '}' || c == ']' || c == ' ' || c == '\t' || c == '\r' || c == '\n';
+    }
+
+    static bool FindJsonLeafFieldValue(std::string_view obj, std::string_view key, size_t& outValPos) noexcept {
+        outValPos = std::string_view::npos;
+        if (obj.size() < 2 || obj.front() != '{' || obj.back() != '}') {
+            return false;
+        }
+        const size_t limit = obj.size() - 1; // index of closing '}'
+        auto skipWs = [&](size_t& p) noexcept {
+            while (p < limit && (obj[p] == ' ' || obj[p] == '\t' || obj[p] == '\r' || obj[p] == '\n')) {
+                ++p;
+            }
+        };
+        auto parseStringEnd = [&](size_t openQuote, size_t& outCloseQuote) noexcept -> bool {
+            size_t p = openQuote + 1;
+            while (p < limit) {
+                if (obj[p] == '\\') {
+                    p += 2;
+                    continue;
+                }
+                if (obj[p] == '"') {
+                    outCloseQuote = p;
+                    return true;
+                }
+                ++p;
+            }
+            return false;
+        };
+
+        size_t p = 1;
+        while (p < limit) {
+            skipWs(p);
+            if (p < limit && obj[p] == ',') {
+                ++p;
+                continue;
+            }
+            if (p >= limit) break;
+            if (obj[p] != '"') {
+                // Malformed key token in fuzz/corrupt input: skip safely to next comma
+                while (p < limit && obj[p] != ',') ++p;
+                continue;
+            }
+
+            size_t keyEnd = 0;
+            if (!parseStringEnd(p, keyEnd)) {
+                return false;
+            }
+            const std::string_view curKey = obj.substr(p + 1, keyEnd - (p + 1));
+            p = keyEnd + 1;
+            skipWs(p);
+            if (p >= limit || obj[p] != ':') {
+                while (p < limit && obj[p] != ',') ++p;
+                continue;
+            }
+            ++p; // skip ':'
+            skipWs(p);
+            if (p >= limit) return false;
+
+            if (curKey == key) {
+                outValPos = p;
                 return true;
+            }
+
+            // Skip this field's value cleanly without matching keys nested inside string values
+            if (obj[p] == '"') {
+                size_t valEnd = 0;
+                if (!parseStringEnd(p, valEnd)) return false;
+                p = valEnd + 1;
+            } else if (obj[p] == '[') {
+                size_t depth = 1;
+                ++p;
+                bool inStr = false;
+                while (p < limit && depth > 0) {
+                    if (inStr) {
+                        if (obj[p] == '\\') {
+                            p += 2;
+                            continue;
+                        }
+                        if (obj[p] == '"') inStr = false;
+                    } else {
+                        if (obj[p] == '"') inStr = true;
+                        else if (obj[p] == '[') ++depth;
+                        else if (obj[p] == ']') --depth;
+                    }
+                    ++p;
+                }
+            } else {
+                while (p < limit && obj[p] != ',') ++p;
+            }
+        }
+        return false;
+    }
+
+    static std::string ExtractJsonLeafStringField(std::string_view obj, std::string_view key) {
+        size_t valPos = 0;
+        if (!FindJsonLeafFieldValue(obj, key, valPos)) return {};
+        if (valPos >= obj.size() || obj[valPos] != '"') return {};
+        const size_t valStart = valPos + 1;
+        size_t p = valStart;
+        while (p < obj.size()) {
+            if (obj[p] == '\\') {
+                if (p + 1 >= obj.size()) return {};
+                p += 2;
+                continue;
+            }
+            if (obj[p] == '"') {
+                return std::string(obj.substr(valStart, p - valStart));
+            }
+            ++p;
+        }
+        return {};
+    }
+
+    static uint64_t ExtractJsonLeafUint64Field(std::string_view obj, std::string_view key) noexcept {
+        size_t valPos = 0;
+        if (!FindJsonLeafFieldValue(obj, key, valPos)) return 0;
+        if (valPos >= obj.size() || obj[valPos] < '0' || obj[valPos] > '9') return 0;
+        uint64_t val = 0;
+        const auto res = std::from_chars(obj.data() + valPos, obj.data() + obj.size(), val);
+        if (res.ec != std::errc{}) return 0;
+        if (res.ptr < obj.data() + obj.size() && !IsJsonDelimiter(*res.ptr)) return 0;
+        return val;
+    }
+
+    static bool ExtractJsonLeafBoolField(std::string_view obj, std::string_view key) noexcept {
+        size_t valPos = 0;
+        if (!FindJsonLeafFieldValue(obj, key, valPos)) return false;
+        if (valPos + 4 <= obj.size() && obj.substr(valPos, 4) == "true") {
+            return (valPos + 4 == obj.size()) || IsJsonDelimiter(obj[valPos + 4]);
+        }
+        return false;
+    }
+
+    static uint32_t ParseServiceMountCount(std::string_view resp) noexcept {
+        auto parseAfter = [&](std::string_view token, bool allowWsBeforeColon, uint32_t& outVal) -> bool {
+            size_t pos = 0;
+            while ((pos = resp.find(token, pos)) != std::string_view::npos) {
+                pos += token.size();
+                if (allowWsBeforeColon) {
+                    while (pos < resp.size() && (resp[pos] == ' ' || resp[pos] == '\t')) ++pos;
+                    if (pos >= resp.size() || resp[pos] != ':') continue;
+                    ++pos;
+                }
+                const char* p = resp.data() + pos;
+                const char* end = resp.data() + resp.size();
+                while (p < end && (*p == ' ' || *p == '\t')) ++p;
+                if (p >= end || *p < '0' || *p > '9') continue;
+                uint32_t val = 0;
+                const auto res = std::from_chars(p, end, val);
+                if (res.ec == std::errc{} && (res.ptr == end || IsJsonDelimiter(*res.ptr))) {
+                    outVal = val;
+                    return true;
+                }
             }
             return false;
         };
 
         uint32_t count = 0;
-        if (parseAfter("\"mountCount\":", count)) return count;
-        if (parseAfter("Mounted Volumes:", count)) return count;
-        if (parseAfter("Active Mounts:", count)) return count;
+        if (parseAfter("\"mountCount\"", true, count)) return count;
+        if (parseAfter("Mounted Volumes:", false, count)) return count;
+        if (parseAfter("Active Mounts:", false, count)) return count;
         return 0;
     }
 
     static void ParseMountsJson(const std::string& resp, FsFormat fmt, std::vector<VolumeInfo>& outMounts) {
-        auto extractStringField = [](std::string_view obj, std::string_view key) -> std::string {
-            std::string pattern;
-            pattern.reserve(key.size() + 2);
-            pattern.push_back('"');
-            pattern.append(key);
-            pattern.push_back('"');
-
-            size_t pos = 0;
-            while ((pos = obj.find(pattern, pos)) != std::string_view::npos) {
-                pos += pattern.size();
-                while (pos < obj.size() && (obj[pos] == ' ' || obj[pos] == '\t')) ++pos;
-                if (pos >= obj.size() || obj[pos] != ':') continue;
-                ++pos;
-                while (pos < obj.size() && (obj[pos] == ' ' || obj[pos] == '\t')) ++pos;
-                if (pos >= obj.size() || obj[pos] != '"') return {};
-                const size_t valStart = pos + 1;
-                size_t valEnd = valStart;
-                while (valEnd < obj.size()) {
-                    if (obj[valEnd] == '"') {
-                        size_t bsCount = 0;
-                        size_t k = valEnd;
-                        while (k > valStart && obj[k - 1] == '\\') {
-                            ++bsCount;
-                            --k;
-                        }
-                        if ((bsCount % 2) == 0) {
-                            return std::string(obj.substr(valStart, valEnd - valStart));
-                        }
-                    }
-                    ++valEnd;
-                }
-                return {};
-            }
-            return {};
-        };
-
-        auto extractUint64Field = [](std::string_view obj, std::string_view key) -> uint64_t {
-            std::string pattern;
-            pattern.reserve(key.size() + 2);
-            pattern.push_back('"');
-            pattern.append(key);
-            pattern.push_back('"');
-
-            size_t pos = 0;
-            while ((pos = obj.find(pattern, pos)) != std::string_view::npos) {
-                pos += pattern.size();
-                while (pos < obj.size() && (obj[pos] == ' ' || obj[pos] == '\t')) ++pos;
-                if (pos >= obj.size() || obj[pos] != ':') continue;
-                ++pos;
-                while (pos < obj.size() && (obj[pos] == ' ' || obj[pos] == '\t')) ++pos;
-                if (pos >= obj.size()) return 0;
-                uint64_t val = 0;
-                const auto res = std::from_chars(obj.data() + pos, obj.data() + obj.size(), val);
-                return (res.ec == std::errc{}) ? val : 0;
-            }
-            return 0;
-        };
-
-        // Iterate leaf JSON objects `{ ... }` with strict per-object boundary clamping
+        // Iterate leaf JSON objects `{ ... }` in O(N) with strict per-object boundary clamping
         const std::string_view sv(resp);
         size_t i = 0;
-        while (i < sv.size()) {
+        while (i < sv.size() && outMounts.size() < MAX_PARSED_IPC_ENTRIES) {
             if (sv[i] != '{') {
                 ++i;
                 continue;
@@ -379,23 +465,22 @@ public:
 
             for (size_t j = objStart + 1; j < sv.size(); ++j) {
                 const char c = sv[j];
-                if (c == '"') {
-                    size_t bsCount = 0;
-                    size_t k = j;
-                    while (k > objStart && sv[k - 1] == '\\') {
-                        ++bsCount;
-                        --k;
+                if (inString) {
+                    if (c == '\\') {
+                        ++j; // safely skip escaped char (loop checks j < sv.size())
+                        continue;
                     }
-                    if ((bsCount % 2) == 0) {
-                        inString = !inString;
+                    if (c == '"') {
+                        inString = false;
                     }
-                } else if (!inString) {
-                    if (c == '{') {
+                } else {
+                    if (c == '"') {
+                        inString = true;
+                    } else if (c == '{') {
                         hasNestedObject = true;
                         i = j;
                         break;
-                    }
-                    if (c == '}') {
+                    } else if (c == '}') {
                         objEnd = j;
                         break;
                     }
@@ -410,12 +495,12 @@ public:
             }
 
             const std::string_view obj = sv.substr(objStart, objEnd - objStart + 1);
-            std::string drive = extractStringField(obj, "drive");
+            std::string drive = ExtractJsonLeafStringField(obj, "drive");
             if (!drive.empty()) {
-                std::string dev = extractStringField(obj, "device");
-                std::string subvol = extractStringField(obj, "subvol");
-                std::string label = extractStringField(obj, "label");
-                uint64_t totalBytes = extractUint64Field(obj, "totalBytes");
+                std::string dev = ExtractJsonLeafStringField(obj, "device");
+                std::string subvol = ExtractJsonLeafStringField(obj, "subvol");
+                std::string label = ExtractJsonLeafStringField(obj, "label");
+                uint64_t totalBytes = ExtractJsonLeafUint64Field(obj, "totalBytes");
 
                 VolumeInfo vol;
                 vol.format = fmt;
@@ -452,7 +537,7 @@ public:
         if (fmt == FsFormat::ZFS) {
             std::istringstream iss(resp);
             std::string line;
-            while (std::getline(iss, line)) {
+            while (std::getline(iss, line) && outMounts.size() < MAX_PARSED_IPC_ENTRIES) {
                 if (!line.empty() && line.back() == '\r') line.pop_back();
                 if (line.empty()) continue;
                 if (line.find("NAME") == 0 || line.find("no datasets") == 0) continue;
@@ -480,24 +565,24 @@ public:
         // 3. TitanReFS / TitanNTFS plain-text line format: "R: -> C:\path\vol.img"
         std::istringstream iss(resp);
         std::string line;
-        while (std::getline(iss, line)) {
+        while (std::getline(iss, line) && outMounts.size() < MAX_PARSED_IPC_ENTRIES) {
             if (!line.empty() && line.back() == '\r') line.pop_back();
             const size_t arrow = line.find("->");
             if (arrow == std::string::npos) continue;
-            std::string drive = line.substr(0, arrow);
-            std::string dev = line.substr(arrow + 2);
-            auto trim = [](std::string& s) {
-                while (!s.empty() && (s.front() == ' ' || s.front() == '\t')) s.erase(s.begin());
-                while (!s.empty() && (s.back() == ' ' || s.back() == '\t')) s.pop_back();
+            auto trimView = [](std::string_view sv) noexcept -> std::string_view {
+                const size_t first = sv.find_first_not_of(" \t");
+                if (first == std::string_view::npos) return {};
+                const size_t last = sv.find_last_not_of(" \t");
+                return sv.substr(first, last - first + 1);
             };
-            trim(drive);
-            trim(dev);
-            if (drive.empty() || dev.empty()) continue;
+            const std::string_view driveSv = trimView(std::string_view(line).substr(0, arrow));
+            const std::string_view devSv = trimView(std::string_view(line).substr(arrow + 2));
+            if (driveSv.empty() || devSv.empty()) continue;
 
             VolumeInfo vol;
             vol.format = fmt;
-            vol.path = std::move(dev);
-            vol.mountedDriveLetter = std::move(drive);
+            vol.path = std::string(devSv);
+            vol.mountedDriveLetter = std::string(driveSv);
             vol.fileSystemName = FsFormatToString(fmt);
             vol.driveType = "Titan Virtual (" + std::string(FsFormatToString(fmt)) + ")";
             vol.isMounted = true;
@@ -514,7 +599,7 @@ public:
             std::istringstream iss(resp);
             std::string line;
             uint64_t syntheticId = 1;
-            while (std::getline(iss, line)) {
+            while (std::getline(iss, line) && outEntries.size() < MAX_PARSED_IPC_ENTRIES) {
                 if (!line.empty() && line.back() == '\r') line.pop_back();
                 if (line.empty() || line.find("NAME") == 0 || line.find("no datasets") == 0) continue;
                 std::istringstream ls(line);
@@ -536,7 +621,7 @@ public:
         // TitanBtrfs JSON: {"subvolumes":[{"drive":"B:","id":256,"name":"@home","isSnapshot":false}]}
         const std::string_view sv(resp);
         size_t i = 0;
-        while (i < sv.size()) {
+        while (i < sv.size() && outEntries.size() < MAX_PARSED_IPC_ENTRIES) {
             if (sv[i] != '{') {
                 ++i;
                 continue;
@@ -547,66 +632,30 @@ public:
             size_t objEnd = std::string_view::npos;
             for (size_t j = objStart + 1; j < sv.size(); ++j) {
                 const char c = sv[j];
-                if (c == '"') {
-                    size_t bs = 0, k = j;
-                    while (k > objStart && sv[k - 1] == '\\') { ++bs; --k; }
-                    if ((bs % 2) == 0) inString = !inString;
-                } else if (!inString) {
-                    if (c == '{') { hasNested = true; i = j; break; }
-                    if (c == '}') { objEnd = j; break; }
+                if (inString) {
+                    if (c == '\\') {
+                        ++j;
+                        continue;
+                    }
+                    if (c == '"') inString = false;
+                } else {
+                    if (c == '"') inString = true;
+                    else if (c == '{') { hasNested = true; i = j; break; }
+                    else if (c == '}') { objEnd = j; break; }
                 }
             }
             if (hasNested) continue;
             if (objEnd == std::string_view::npos) break;
 
             const std::string_view obj = sv.substr(objStart, objEnd - objStart + 1);
-            auto extractStr = [&](std::string_view key) -> std::string {
-                std::string pat = "\"" + std::string(key) + "\"";
-                size_t pos = obj.find(pat);
-                if (pos == std::string_view::npos) return {};
-                pos += pat.size();
-                while (pos < obj.size() && (obj[pos] == ' ' || obj[pos] == '\t')) ++pos;
-                if (pos >= obj.size() || obj[pos] != ':') return {};
-                ++pos;
-                while (pos < obj.size() && (obj[pos] == ' ' || obj[pos] == '\t')) ++pos;
-                if (pos >= obj.size() || obj[pos] != '"') return {};
-                const size_t valStart = pos + 1;
-                size_t valEnd = valStart;
-                while (valEnd < obj.size()) {
-                    if (obj[valEnd] == '"') {
-                        size_t bs = 0, k = valEnd;
-                        while (k > valStart && obj[k - 1] == '\\') { ++bs; --k; }
-                        if ((bs % 2) == 0) return std::string(obj.substr(valStart, valEnd - valStart));
-                    }
-                    ++valEnd;
-                }
-                return {};
-            };
-            auto extractU64 = [&](std::string_view key) -> uint64_t {
-                std::string pat = "\"" + std::string(key) + "\"";
-                size_t pos = obj.find(pat);
-                if (pos == std::string_view::npos) return 0;
-                pos += pat.size();
-                while (pos < obj.size() && (obj[pos] == ' ' || obj[pos] == '\t')) ++pos;
-                if (pos >= obj.size() || obj[pos] != ':') return 0;
-                ++pos;
-                while (pos < obj.size() && (obj[pos] == ' ' || obj[pos] == '\t')) ++pos;
-                uint64_t v = 0;
-                if (pos < obj.size() && std::from_chars(obj.data() + pos, obj.data() + obj.size(), v).ec == std::errc{}) {
-                    return v;
-                }
-                return 0;
-            };
-
-            std::string name = extractStr("name");
+            std::string name = ExtractJsonLeafStringField(obj, "name");
             if (!name.empty()) {
                 SubvolSnapshotEntry ent{};
                 ent.format = fmt;
-                ent.id = extractU64("id");
-                ent.driveLetter = extractStr("drive");
+                ent.id = ExtractJsonLeafUint64Field(obj, "id");
+                ent.driveLetter = ExtractJsonLeafStringField(obj, "drive");
                 ent.name = std::move(name);
-                ent.isSnapshot = (obj.find("\"isSnapshot\":true") != std::string_view::npos ||
-                                  obj.find("\"isSnapshot\": true") != std::string_view::npos);
+                ent.isSnapshot = ExtractJsonLeafBoolField(obj, "isSnapshot");
                 outEntries.push_back(std::move(ent));
             }
             i = objEnd + 1;

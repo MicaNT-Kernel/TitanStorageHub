@@ -202,7 +202,8 @@ public:
                 do {
                     if (ip >= ipEnd) return false;
                     s = *ip++;
-                    if (litLen > static_cast<size_t>(opEnd - op) - s) return false;
+                    const size_t opRem = static_cast<size_t>(opEnd - op);
+                    if (static_cast<size_t>(s) > opRem || litLen > opRem - static_cast<size_t>(s)) return false;
                     litLen += s;
                 } while (s == 255);
             }
@@ -235,7 +236,8 @@ public:
                 do {
                     if (ip >= ipEnd) return false;
                     s = *ip++;
-                    if (matchLen > static_cast<size_t>(opEnd - op) - s) return false;
+                    const size_t opRem = static_cast<size_t>(opEnd - op);
+                    if (static_cast<size_t>(s) > opRem || matchLen > opRem - static_cast<size_t>(s)) return false;
                     matchLen += s;
                 } while (s == 255);
             }

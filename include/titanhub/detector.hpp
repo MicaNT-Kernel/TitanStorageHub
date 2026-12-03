@@ -415,17 +415,29 @@ public:
         }
 
         // 15. Check ZFS VDEV Label / Uberblock Magic
-        for (size_t off = 0; off + 8 <= bytesRead; off += 512) {
+        for (size_t off = 0; bytesRead >= 8 && off <= bytesRead - 8; off += 512) {
             const uint64_t val = readLe64(off);
-            const bool isUberblockMagic = (val == 0x00bab10cULL || val == 0x0cb1ba0000000000ULL);
+            const bool isUberblockLe = (val == 0x00bab10cULL);
+            const bool isUberblockBe = (val == 0x0cb1ba0000000000ULL);
+            const bool isUberblockMagic = isUberblockLe || isUberblockBe;
             const bool isZfsPoolStr = (std::memcmp(buffer.data() + off, "zfs_pool", 8) == 0);
-            const bool isSpaVersionStr = (off + 11 <= bytesRead &&
+            const bool isSpaVersionStr = (bytesRead >= 11 && off <= bytesRead - 11 &&
                                           std::memcmp(buffer.data() + off, "spa_version", 11) == 0);
             if (isUberblockMagic || isZfsPoolStr || isSpaVersionStr) {
                 res.format = FsFormat::ZFS;
                 res.label = "ZFS Pool";
-                if (isUberblockMagic && off + 16 <= bytesRead) {
-                    const uint64_t ubVer = readLe64(off + 8);
+                if (isUberblockMagic && bytesRead >= 16 && off <= bytesRead - 16) {
+                    uint64_t ubVer = readLe64(off + 8);
+                    if (isUberblockBe) {
+                        ubVer = ((ubVer >> 56) & 0x00000000000000FFULL) |
+                                ((ubVer >> 40) & 0x000000000000FF00ULL) |
+                                ((ubVer >> 24) & 0x0000000000FF0000ULL) |
+                                ((ubVer >> 8)  & 0x00000000FF000000ULL) |
+                                ((ubVer << 8)  & 0x000000FF00000000ULL) |
+                                ((ubVer << 24) & 0x0000FF0000000000ULL) |
+                                ((ubVer << 40) & 0x00FF000000000000ULL) |
+                                ((ubVer << 56) & 0xFF00000000000000ULL);
+                    }
                     res.versionDetail = (ubVer > 0 && ubVer <= 5000ULL)
                         ? ("ZFS (SPA v" + std::to_string(ubVer) + ")")
                         : "ZFS";
@@ -479,6 +491,10 @@ public:
         }
         CloseHandle(hFile);
 #else
+        std::error_code ec;
+        if (std::filesystem::is_directory(path, ec)) {
+            return res;
+        }
         std::ifstream file(path, std::ios::binary);
         if (!file.is_open()) return res;
 

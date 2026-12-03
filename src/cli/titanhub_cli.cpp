@@ -175,7 +175,8 @@ int CmdInspect(const std::filesystem::path& imagePath, bool asJson) {
     }
 
     std::error_code ec;
-    const uint64_t backingSize = std::filesystem::file_size(imagePath, ec);
+    const uint64_t rawBackingSize = std::filesystem::file_size(imagePath, ec);
+    const uint64_t backingSize = ec ? 0ULL : rawBackingSize;
     const uint64_t virtualSize = disk->GetVirtualSize();
     const uint32_t sectorSize = disk->GetSectorSize();
     const uint64_t totalSectors = (sectorSize > 0) ? (virtualSize / sectorSize) : 0;
@@ -193,7 +194,11 @@ int CmdInspect(const std::filesystem::path& imagePath, bool asJson) {
         }
     }
 
-    const std::string scheme = pt.isGpt ? "GPT" : (pt.hasMbrSignature && !pt.partitions.empty() ? "MBR" : "None/Raw");
+    const std::string scheme = pt.isGpt
+        ? (pt.hasHybridMbr ? "Hybrid GPT/MBR" : "GPT")
+        : (pt.hasMbrSignature && pt.hasExtendedPartition
+               ? "MBR (Extended/EBR)"
+               : (pt.hasMbrSignature && !pt.partitions.empty() ? "MBR" : "None/Raw"));
 
     if (asJson) {
         std::cout << "{"
@@ -238,7 +243,8 @@ int CmdInspect(const std::filesystem::path& imagePath, bool asJson) {
                           << "\"uniqueGuid\":\"" << titanhub::vhd::FormatGuid(p.uniqueGuid) << "\","
                           << "\"name\":\"" << JsonEscape(p.partName) << "\",";
             } else {
-                std::cout << "\"mbrType\":" << static_cast<unsigned>(p.mbrType) << ",";
+                std::cout << "\"mbrType\":" << static_cast<unsigned>(p.mbrType) << ","
+                          << "\"isLogical\":" << (p.isLogical ? "true" : "false") << ",";
             }
             std::cout << "\"filesystem\":\"" << JsonEscape(titanhub::FsFormatToString(p.detectedFs)) << "\","
                       << "\"label\":\"" << JsonEscape(p.fsLabel) << "\""
@@ -284,7 +290,7 @@ int CmdInspect(const std::filesystem::path& imagePath, bool asJson) {
         for (const auto& p : pt.partitions) {
             const uint64_t lastLba = (p.sectorCount > 0) ? (p.startSector + p.sectorCount - 1ULL) : p.startSector;
             std::cout << "  [" << p.index << "] "
-                      << (p.isGpt ? "GPT" : "MBR")
+                      << (p.isGpt ? "GPT" : (p.isLogical ? "MBR-EBR" : "MBR"))
                       << " | LBA " << p.startSector << " .. " << lastLba
                       << " (" << p.sectorCount << " sectors, " << FormatBytesHuman(p.lengthBytes) << ")\n";
             if (p.isGpt) {

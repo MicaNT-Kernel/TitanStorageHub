@@ -11,6 +11,7 @@
 #include <cstddef>
 #include <cstdio>
 #include <limits>
+#include <set>
 #include <string>
 #include <string_view>
 #include <vector>
@@ -61,6 +62,8 @@ struct VirtualPartition {
     uint64_t                lengthBytes{0};
     uint8_t                 mbrType{0};
     bool                    isGpt{false};
+    bool                    isLogical{false};
+    uint64_t                ebrLba{0};
     std::array<uint8_t, 16> typeGuid{};
     std::array<uint8_t, 16> uniqueGuid{};
     std::string             partName;
@@ -75,6 +78,20 @@ struct VirtualPartition {
 struct PartitionTableInfo {
     bool                          hasMbrSignature{false};
     bool                          hasProtectiveMbr{false};
+    bool                          hasHybridMbr{false};
+    uint32_t                      hybridMbrPartitionCount{0};
+    bool                          hasExtendedPartition{false};
+    uint64_t                      extendedStartLba{0};
+    uint64_t                      extendedSectorCount{0};
+    uint32_t                      ebrChainDepth{0};
+    bool                          ebrCycleDetected{false};
+    bool                          ebrChainTruncated{false};
+    bool                          ebrInvalidSignature{false};
+    bool                          mbrHasOverlappingPartitions{false};
+    bool                          mbrHasOutOfBoundsPartitions{false};
+    bool                          mbrHasInvalidChs{false};
+    bool                          gptHasOverlappingPartitions{false};
+    bool                          gptHasOutOfBoundsPartitions{false};
     bool                          isGpt{false};
     bool                          gptHeaderValid{false};
     bool                          gptPrimaryHeaderPresent{false};
@@ -101,6 +118,8 @@ struct PartitionTableInfo {
     bool                          gptBackupHeaderPresent{false};
     bool                          gptBackupHeaderCrc32Valid{false};
     bool                          gptBackupEntriesCrc32Valid{false};
+    std::vector<std::string>      validationErrors;
+    std::vector<std::string>      validationWarnings;
     std::vector<VirtualPartition> partitions;
 };
 
@@ -120,8 +139,8 @@ struct DiskIntegrityReport {
     PartitionTableInfo       partitionTable;
 };
 
-inline uint32_t ComputeCrc32(const uint8_t* data, size_t len) noexcept {
-    uint32_t crc = 0xFFFFFFFFU;
+inline uint32_t ComputeCrc32Update(uint32_t runningCrc, const uint8_t* data, size_t len) noexcept {
+    uint32_t crc = runningCrc;
     for (size_t i = 0; i < len; ++i) {
         crc ^= static_cast<uint32_t>(data[i]);
         for (int b = 0; b < 8; ++b) {
@@ -129,7 +148,139 @@ inline uint32_t ComputeCrc32(const uint8_t* data, size_t len) noexcept {
             crc = (crc >> 1U) ^ (0xEDB88320U & mask);
         }
     }
-    return ~crc;
+    return crc;
+}
+
+inline uint32_t ComputeCrc32(const uint8_t* data, size_t len) noexcept {
+    return ~ComputeCrc32Update(0xFFFFFFFFU, data, len);
+}
+
+// ============================================================================
+// Clean-Room FIPS 180-4 SHA-256 Streaming Hasher
+// ============================================================================
+class Sha256Hasher {
+public:
+    void Update(const void* data, size_t len) noexcept {
+        if (!data || len == 0) return;
+        const auto* bytes = static_cast<const uint8_t*>(data);
+        size_t offset = 0;
+        if (m_BufLen > 0) {
+            const size_t need = 64U - m_BufLen;
+            const size_t take = std::min(need, len);
+            std::memcpy(m_Buf.data() + m_BufLen, bytes, take);
+            m_BufLen += take;
+            offset += take;
+            if (m_BufLen == 64U) {
+                ProcessBlock(m_Buf.data());
+                m_TotalBits += 512ULL;
+                m_BufLen = 0;
+            }
+        }
+        while (len - offset >= 64U) {
+            ProcessBlock(bytes + offset);
+            m_TotalBits += 512ULL;
+            offset += 64U;
+        }
+        if (offset < len) {
+            m_BufLen = len - offset;
+            std::memcpy(m_Buf.data(), bytes + offset, m_BufLen);
+        }
+    }
+
+    std::array<uint8_t, 32> Finalize() noexcept {
+        const uint64_t totalBits = m_TotalBits + static_cast<uint64_t>(m_BufLen) * 8ULL;
+        m_Buf[m_BufLen++] = 0x80U;
+        if (m_BufLen > 56U) {
+            while (m_BufLen < 64U) m_Buf[m_BufLen++] = 0U;
+            ProcessBlock(m_Buf.data());
+            m_BufLen = 0;
+        }
+        while (m_BufLen < 56U) m_Buf[m_BufLen++] = 0U;
+        for (int i = 7; i >= 0; --i) {
+            m_Buf[56U + static_cast<size_t>(7 - i)] = static_cast<uint8_t>((totalBits >> (i * 8)) & 0xFFULL);
+        }
+        ProcessBlock(m_Buf.data());
+
+        std::array<uint8_t, 32> digest{};
+        for (size_t i = 0; i < 8U; ++i) {
+            digest[i * 4U + 0U] = static_cast<uint8_t>((m_State[i] >> 24) & 0xFFU);
+            digest[i * 4U + 1U] = static_cast<uint8_t>((m_State[i] >> 16) & 0xFFU);
+            digest[i * 4U + 2U] = static_cast<uint8_t>((m_State[i] >> 8) & 0xFFU);
+            digest[i * 4U + 3U] = static_cast<uint8_t>(m_State[i] & 0xFFU);
+        }
+        return digest;
+    }
+
+private:
+    static constexpr uint32_t RotR(uint32_t x, uint32_t n) noexcept {
+        return (x >> n) | (x << (32U - n));
+    }
+
+    void ProcessBlock(const uint8_t block[64]) noexcept {
+        static constexpr std::array<uint32_t, 64> kK = {
+            0x428a2f98U, 0x71374491U, 0xb5c0fbcfU, 0xe9b5dba5U, 0x3956c25bU, 0x59f111f1U, 0x923f82a4U, 0xab1c5ed5U,
+            0xd807aa98U, 0x12835b01U, 0x243185beU, 0x550c7dc3U, 0x72be5d74U, 0x80deb1feU, 0x9bdc06a7U, 0xc19bf174U,
+            0xe49b69c1U, 0xefbe4786U, 0x0fc19dc6U, 0x240ca1ccU, 0x2de92c6fU, 0x4a7484aaU, 0x5cb0a9dcU, 0x76f988daU,
+            0x983e5152U, 0xa831c66dU, 0xb00327c8U, 0xbf597fc7U, 0xc6e00bf3U, 0xd5a79147U, 0x06ca6351U, 0x14292967U,
+            0x27b70a85U, 0x2e1b2138U, 0x4d2c6dfcU, 0x53380d13U, 0x650a7354U, 0x766a0abbU, 0x81c2c92eU, 0x92722c85U,
+            0xa2bfe8a1U, 0xa81a664bU, 0xc24b8b70U, 0xc76c51a3U, 0xd192e819U, 0xd6990624U, 0xf40e3585U, 0x106aa070U,
+            0x19a4c116U, 0x1e376c08U, 0x2748774cU, 0x34b0bcb5U, 0x391c0cb3U, 0x4ed8aa4aU, 0x5b9cca4fU, 0x682e6ff3U,
+            0x748f82eeU, 0x78a5636fU, 0x84c87814U, 0x8cc70208U, 0x90befffaU, 0xa4506cebU, 0xbef9a3f7U, 0xc67178f2U
+        };
+
+        std::array<uint32_t, 64> w{};
+        for (size_t i = 0; i < 16U; ++i) {
+            w[i] = (static_cast<uint32_t>(block[i * 4U + 0U]) << 24) |
+                   (static_cast<uint32_t>(block[i * 4U + 1U]) << 16) |
+                   (static_cast<uint32_t>(block[i * 4U + 2U]) << 8) |
+                   static_cast<uint32_t>(block[i * 4U + 3U]);
+        }
+        for (size_t i = 16U; i < 64U; ++i) {
+            const uint32_t s0 = RotR(w[i - 15U], 7U) ^ RotR(w[i - 15U], 18U) ^ (w[i - 15U] >> 3U);
+            const uint32_t s1 = RotR(w[i - 2U], 17U) ^ RotR(w[i - 2U], 19U) ^ (w[i - 2U] >> 10U);
+            w[i] = w[i - 16U] + s0 + w[i - 7U] + s1;
+        }
+
+        uint32_t a = m_State[0], b = m_State[1], c = m_State[2], d = m_State[3];
+        uint32_t e = m_State[4], f = m_State[5], g = m_State[6], h = m_State[7];
+        for (size_t i = 0; i < 64U; ++i) {
+            const uint32_t S1 = RotR(e, 6U) ^ RotR(e, 11U) ^ RotR(e, 25U);
+            const uint32_t ch = (e & f) ^ ((~e) & g);
+            const uint32_t temp1 = h + S1 + ch + kK[i] + w[i];
+            const uint32_t S0 = RotR(a, 2U) ^ RotR(a, 13U) ^ RotR(a, 22U);
+            const uint32_t maj = (a & b) ^ (a & c) ^ (b & c);
+            const uint32_t temp2 = S0 + maj;
+
+            h = g; g = f; f = e; e = d + temp1;
+            d = c; c = b; b = a; a = temp1 + temp2;
+        }
+        m_State[0] += a; m_State[1] += b; m_State[2] += c; m_State[3] += d;
+        m_State[4] += e; m_State[5] += f; m_State[6] += g; m_State[7] += h;
+    }
+
+    std::array<uint32_t, 8> m_State{
+        0x6a09e667U, 0xbb67ae85U, 0x3c6ef372U, 0xa54ff53aU,
+        0x510e527fU, 0x9b05688cU, 0x1f83d9abU, 0x5be0cd19U
+    };
+    std::array<uint8_t, 64> m_Buf{};
+    size_t                  m_BufLen{0};
+    uint64_t                m_TotalBits{0};
+};
+
+inline std::array<uint8_t, 32> ComputeSha256(const void* data, size_t len) noexcept {
+    Sha256Hasher h;
+    h.Update(data, len);
+    return h.Finalize();
+}
+
+inline std::string Sha256ToHex(const std::array<uint8_t, 32>& digest) {
+    static constexpr char kHex[] = "0123456789abcdef";
+    std::string out(64, '0');
+    for (size_t i = 0; i < 32U; ++i) {
+        out[i * 2U + 0U] = kHex[(digest[i] >> 4) & 0x0FU];
+        out[i * 2U + 1U] = kHex[digest[i] & 0x0FU];
+    }
+    return out;
 }
 
 inline uint32_t ComputeVhdChecksum(const uint8_t* data, size_t len, size_t checksumOffset) noexcept {
@@ -198,6 +349,32 @@ inline bool AlignUp(uint64_t value, uint64_t alignment, uint64_t& out) noexcept 
         return true;
     }
     return SafeAdd(value, alignment - rem, out);
+}
+
+inline bool RangesOverlapU64(uint64_t aStart, uint64_t aLen, uint64_t bStart, uint64_t bLen) noexcept {
+    if (aLen == 0 || bLen == 0) return false;
+    uint64_t aEnd = 0;
+    uint64_t bEnd = 0;
+    if (!SafeAdd(aStart, aLen, aEnd) || !SafeAdd(bStart, bLen, bEnd)) {
+        return true; // Treat overflowing range conservatively as overlapping
+    }
+    return aStart < bEnd && bStart < aEnd;
+}
+
+inline bool IsExtendedMbrType(uint8_t sysId) noexcept {
+    return sysId == 0x05U || sysId == 0x0FU || sysId == 0x85U;
+}
+
+inline bool ValidateMbrChsTuple(const uint8_t chs[3]) noexcept {
+    const uint8_t head = chs[0];
+    const uint8_t sec = static_cast<uint8_t>(chs[1] & 0x3FU);
+    const uint16_t cyl = static_cast<uint16_t>((static_cast<uint16_t>(chs[1] & 0xC0U) << 2) | chs[2]);
+    // All-zero (LBA-only / omitted CHS) is valid
+    if (head == 0U && sec == 0U && cyl == 0U) return true;
+    // Saturated CHS sentinels (0xFE/0xFF, 0xFF, 0xFF) are valid for >= 8 GiB / PMBR
+    if ((head == 0xFEU || head == 0xFFU) && chs[1] == 0xFFU && chs[2] == 0xFFU) return true;
+    // 1-based CHS sector must be in 1..63 whenever CHS is populated
+    return sec >= 1U && sec <= 63U;
 }
 
 inline bool QueryFileSize(std::istream& file, uint64_t& outSize) {
@@ -311,6 +488,8 @@ public:
         return WriteBytes(offset, static_cast<size_t>(length64), inBuffer);
     }
 
+    static constexpr uint32_t MAX_EBR_CHAIN_DEPTH = 128U;
+
     PartitionTableInfo InspectPartitionTable() {
         PartitionTableInfo info{};
         const uint32_t sectorSize = GetSectorSize();
@@ -334,13 +513,124 @@ public:
         }
         info.hasMbrSignature = true;
 
-        // Check if Protective MBR for GPT
+        struct RawMbrEntry {
+            int      slot{0};
+            uint8_t  bootFlag{0};
+            uint8_t  startChs[3]{0, 0, 0};
+            uint8_t  sysId{0};
+            uint8_t  endChs[3]{0, 0, 0};
+            uint32_t startLba{0};
+            uint32_t sectorCount{0};
+        };
+
+        std::array<RawMbrEntry, 4> mbrEntries{};
+        uint32_t eeCount = 0;
+        uint32_t nonEeCount = 0;
+        RawMbrEntry firstEe{};
+
         for (int i = 0; i < 4; ++i) {
             const size_t entryOffset = 446 + (static_cast<size_t>(i) * 16);
-            const uint8_t sysId = sector0[entryOffset + 4];
-            if (sysId == 0xEE) {
+            RawMbrEntry e{};
+            e.slot = i + 1;
+            e.bootFlag = sector0[entryOffset + 0];
+            std::memcpy(e.startChs, sector0.data() + entryOffset + 1, 3);
+            e.sysId = sector0[entryOffset + 4];
+            std::memcpy(e.endChs, sector0.data() + entryOffset + 5, 3);
+            std::memcpy(&e.startLba, sector0.data() + entryOffset + 8, sizeof(e.startLba));
+            std::memcpy(&e.sectorCount, sector0.data() + entryOffset + 12, sizeof(e.sectorCount));
+            mbrEntries[static_cast<size_t>(i)] = e;
+
+            if (e.sysId == 0xEEU) {
+                if (eeCount == 0U) firstEe = e;
+                ++eeCount;
                 info.hasProtectiveMbr = true;
-                break;
+            } else if (e.sysId != 0U) {
+                ++nonEeCount;
+            }
+
+            if (e.sysId != 0U) {
+                if (!detail::ValidateMbrChsTuple(e.startChs) || !detail::ValidateMbrChsTuple(e.endChs)) {
+                    info.mbrHasInvalidChs = true;
+                    info.validationErrors.push_back(
+                        "MBR slot " + std::to_string(e.slot) + " contains malformed CHS geometry (sector == 0)");
+                }
+            }
+        }
+
+        if (eeCount > 1U) {
+            info.mbrHasOverlappingPartitions = true;
+            info.validationErrors.push_back(
+                "Corrupt Protective MBR: multiple 0xEE entries (" + std::to_string(eeCount) + ")");
+        }
+        if (eeCount > 0U && nonEeCount > 0U) {
+            info.hasHybridMbr = true;
+            info.hybridMbrPartitionCount = nonEeCount;
+            info.validationWarnings.push_back(
+                "Hybrid GPT/MBR layout detected (" + std::to_string(nonEeCount) +
+                " legacy MBR partition(s) alongside 0xEE protective entry); GPT is authoritative");
+        }
+
+        // Validate 0xEE protective entry & Hybrid MBR entries against LBA bounds and overlaps
+        std::vector<std::pair<uint64_t, uint64_t>> hybridMbrExtents;
+        if (info.hasProtectiveMbr) {
+            if (firstEe.startLba != 0U || firstEe.sectorCount != 0U) {
+                if (firstEe.startLba == 0U || static_cast<uint64_t>(firstEe.startLba) >= totalSectors) {
+                    info.mbrHasOutOfBoundsPartitions = true;
+                    info.validationErrors.push_back(
+                        "Protective MBR (0xEE) startLba is out of bounds or overlaps MBR sector 0");
+                } else if (firstEe.sectorCount == 0U) {
+                    info.mbrHasOutOfBoundsPartitions = true;
+                    info.validationErrors.push_back("Protective MBR (0xEE) has zero sectorCount");
+                } else if (firstEe.sectorCount != 0xFFFFFFFFU &&
+                           static_cast<uint64_t>(firstEe.sectorCount) > totalSectors - static_cast<uint64_t>(firstEe.startLba)) {
+                    info.mbrHasOutOfBoundsPartitions = true;
+                    info.validationErrors.push_back(
+                        "Protective MBR (0xEE) extent exceeds virtual disk capacity");
+                }
+            }
+
+            if (info.hasHybridMbr) {
+                const uint64_t eeSpanCount = (firstEe.sectorCount == 0xFFFFFFFFU)
+                    ? ((firstEe.startLba < totalSectors) ? (totalSectors - firstEe.startLba) : 0ULL)
+                    : static_cast<uint64_t>(firstEe.sectorCount);
+
+                for (const auto& e : mbrEntries) {
+                    if (e.sysId == 0U || e.sysId == 0xEEU) continue;
+                    if (detail::IsExtendedMbrType(e.sysId)) {
+                        info.mbrHasOverlappingPartitions = true;
+                        info.validationErrors.push_back(
+                            "Hybrid GPT/MBR slot " + std::to_string(e.slot) +
+                            " declares an illegal Extended Partition (0x05/0x0F/0x85)");
+                        continue;
+                    }
+                    if (e.startLba == 0U || e.sectorCount == 0U ||
+                        static_cast<uint64_t>(e.startLba) >= totalSectors ||
+                        static_cast<uint64_t>(e.sectorCount) > totalSectors - static_cast<uint64_t>(e.startLba)) {
+                        info.mbrHasOutOfBoundsPartitions = true;
+                        info.validationErrors.push_back(
+                            "Hybrid MBR slot " + std::to_string(e.slot) +
+                            " exceeds virtual disk capacity or overlaps sector 0");
+                        continue;
+                    }
+                    if (eeSpanCount > 0U && firstEe.startLba > 0U &&
+                        detail::RangesOverlapU64(firstEe.startLba, eeSpanCount, e.startLba, e.sectorCount)) {
+                        info.mbrHasOverlappingPartitions = true;
+                        info.validationErrors.push_back(
+                            "Hybrid MBR slot " + std::to_string(e.slot) +
+                            " overlaps the 0xEE GPT protective entry");
+                    }
+                    for (const auto& prev : hybridMbrExtents) {
+                        if (detail::RangesOverlapU64(prev.first, prev.second, e.startLba, e.sectorCount)) {
+                            info.mbrHasOverlappingPartitions = true;
+                            info.validationErrors.push_back(
+                                "Hybrid MBR slot " + std::to_string(e.slot) +
+                                " overlaps another legacy MBR partition");
+                            break;
+                        }
+                    }
+                    hybridMbrExtents.emplace_back(static_cast<uint64_t>(e.startLba),
+                                                  static_cast<uint64_t>(e.sectorCount));
+                }
             }
         }
 
@@ -404,7 +694,8 @@ public:
                 }
 
                 cand.usableRangeValid = (cand.firstUsableLba == 0 && cand.lastUsableLba == 0) ||
-                                        (cand.firstUsableLba <= cand.lastUsableLba &&
+                                        (cand.firstUsableLba >= 2ULL &&
+                                         cand.firstUsableLba <= cand.lastUsableLba &&
                                          cand.lastUsableLba < totalSectors);
 
                 if (cand.entrySize >= 128U && cand.entrySize <= 4096U &&
@@ -450,6 +741,7 @@ public:
                 info.gptEntriesCrc32Computed = active.entriesCrc32Computed;
                 info.gptEntriesCrc32Valid = active.entriesCrc32Valid;
 
+                std::vector<std::pair<uint64_t, uint64_t>> acceptedExtents;
                 uint32_t partIdx = 1;
                 for (uint32_t p = 0; p < active.numEntries; ++p) {
                     const size_t entryByteOff = static_cast<size_t>(p) * static_cast<size_t>(active.entrySize);
@@ -466,10 +758,20 @@ public:
                     uint64_t lastLba = 0;
                     std::memcpy(&firstLba, pEntry + 32, sizeof(firstLba));
                     std::memcpy(&lastLba, pEntry + 40, sizeof(lastLba));
-                    if (lastLba < firstLba) continue;
+                    if (lastLba < firstLba) {
+                        info.gptHasOutOfBoundsPartitions = true;
+                        info.validationErrors.push_back(
+                            "GPT entry " + std::to_string(p + 1U) + " has inverted LBA range (lastLba < firstLba)");
+                        continue;
+                    }
 
                     const uint64_t deltaLba = lastLba - firstLba;
-                    if (deltaLba == std::numeric_limits<uint64_t>::max()) continue;
+                    if (deltaLba == std::numeric_limits<uint64_t>::max()) {
+                        info.gptHasOutOfBoundsPartitions = true;
+                        info.validationErrors.push_back(
+                            "GPT entry " + std::to_string(p + 1U) + " sectorCount overflows uint64");
+                        continue;
+                    }
                     const uint64_t sectorCount = deltaLba + 1ULL;
                     uint64_t startBytes = 0;
                     uint64_t lenBytes = 0;
@@ -477,6 +779,37 @@ public:
                     if (!detail::SafeMul(firstLba, sectorSize, startBytes) ||
                         !detail::SafeMul(sectorCount, sectorSize, lenBytes) ||
                         !detail::SafeAdd(startBytes, lenBytes, endBytes)) {
+                        info.gptHasOutOfBoundsPartitions = true;
+                        info.validationErrors.push_back(
+                            "GPT entry " + std::to_string(p + 1U) + " byte bounds overflow uint64");
+                        continue;
+                    }
+
+                    const bool outsideDisk = (firstLba == 0ULL || lastLba >= totalSectors || endBytes > virtualSize);
+                    const bool outsideUsable = (active.firstUsableLba != 0ULL || active.lastUsableLba != 0ULL) &&
+                                               (firstLba < active.firstUsableLba || lastLba > active.lastUsableLba);
+                    if (outsideDisk || outsideUsable) {
+                        info.gptHasOutOfBoundsPartitions = true;
+                        info.validationErrors.push_back(
+                            "GPT partition " + std::to_string(partIdx) + " (LBA " + std::to_string(firstLba) +
+                            ".." + std::to_string(lastLba) + ") exceeds usable/virtual disk bounds");
+                        ++partIdx;
+                        continue;
+                    }
+
+                    bool overlapsExisting = false;
+                    for (const auto& prev : acceptedExtents) {
+                        if (detail::RangesOverlapU64(prev.first, prev.second, firstLba, sectorCount)) {
+                            overlapsExisting = true;
+                            break;
+                        }
+                    }
+                    if (overlapsExisting) {
+                        info.gptHasOverlappingPartitions = true;
+                        info.validationErrors.push_back(
+                            "GPT partition " + std::to_string(partIdx) + " (LBA " + std::to_string(firstLba) +
+                            ".." + std::to_string(lastLba) + ") overlaps an earlier GPT partition");
+                        ++partIdx;
                         continue;
                     }
 
@@ -504,7 +837,26 @@ public:
                     }
 
                     ProbePartitionFilesystem(vp);
+                    acceptedExtents.emplace_back(firstLba, sectorCount);
                     info.partitions.push_back(std::move(vp));
+                }
+
+                // Cross-check Hybrid MBR entries against active GPT partitions
+                if (info.hasHybridMbr) {
+                    for (const auto& hm : hybridMbrExtents) {
+                        bool matchedGpt = false;
+                        for (const auto& gp : info.partitions) {
+                            if (gp.startSector == hm.first && gp.sectorCount == hm.second) {
+                                matchedGpt = true;
+                                break;
+                            }
+                        }
+                        if (!matchedGpt) {
+                            info.validationWarnings.push_back(
+                                "Hybrid MBR entry (LBA " + std::to_string(hm.first) + ", " +
+                                std::to_string(hm.second) + " sectors) does not match any GPT partition extent");
+                        }
+                    }
                 }
             };
 
@@ -516,6 +868,7 @@ public:
 
             const bool primaryValid = primary.signatureValid &&
                                       primary.headerCrc32Valid &&
+                                      primary.currentLba == 1ULL &&
                                       primary.entryTableRead &&
                                       primary.entriesCrc32Valid &&
                                       primary.usableRangeValid;
@@ -568,31 +921,326 @@ public:
             }
         }
 
-        // If not GPT (and not a Protective MBR), parse legacy MBR partition table
+        // If not GPT (and not a Protective/Hybrid MBR), parse legacy MBR + Extended/EBR chain
         if (info.partitions.empty() && !info.isGpt && !info.hasProtectiveMbr) {
-            uint32_t partIdx = 1;
-            for (int i = 0; i < 4; ++i) {
-                const size_t entryOffset = 446 + (static_cast<size_t>(i) * 16);
-                const uint8_t sysId = sector0[entryOffset + 4];
-                if (sysId == 0 || sysId == 0xEE) continue;
+            std::vector<std::pair<uint64_t, uint64_t>> primaryExtents;
+            uint32_t partIdx = 1U;
+            bool foundExtended = false;
+            uint64_t extBaseLba = 0;
+            uint64_t extSectorCount = 0;
+            uint64_t extEndLba = 0;
 
-                uint32_t startLba = 0;
-                uint32_t sectorCount = 0;
-                std::memcpy(&startLba, sector0.data() + entryOffset + 8, sizeof(startLba));
-                std::memcpy(&sectorCount, sector0.data() + entryOffset + 12, sizeof(sectorCount));
-                if (sectorCount == 0) continue;
+            for (const auto& e : mbrEntries) {
+                if (e.sysId == 0U || e.sysId == 0xEEU) continue;
+
+                if (e.sectorCount == 0U) {
+                    info.mbrHasOutOfBoundsPartitions = true;
+                    info.validationErrors.push_back(
+                        "MBR slot " + std::to_string(e.slot) + " has non-zero type with zero sectorCount");
+                    continue;
+                }
+                if (e.startLba == 0U) {
+                    info.mbrHasOutOfBoundsPartitions = true;
+                    info.validationErrors.push_back(
+                        "MBR slot " + std::to_string(e.slot) + " starts at LBA 0 (overlaps MBR)");
+                    continue;
+                }
+
+                const uint64_t startLba64 = static_cast<uint64_t>(e.startLba);
+                const uint64_t secCount64 = static_cast<uint64_t>(e.sectorCount);
+                if (startLba64 >= totalSectors || secCount64 > totalSectors - startLba64) {
+                    info.mbrHasOutOfBoundsPartitions = true;
+                    info.validationErrors.push_back(
+                        "MBR slot " + std::to_string(e.slot) + " (LBA " + std::to_string(startLba64) +
+                        ", " + std::to_string(secCount64) + " sectors) exceeds virtual disk capacity");
+                    continue;
+                }
+
+                bool overlaps = false;
+                for (const auto& prev : primaryExtents) {
+                    if (detail::RangesOverlapU64(prev.first, prev.second, startLba64, secCount64)) {
+                        overlaps = true;
+                        break;
+                    }
+                }
+                if (overlaps) {
+                    info.mbrHasOverlappingPartitions = true;
+                    info.validationErrors.push_back(
+                        "MBR slot " + std::to_string(e.slot) + " overlaps an earlier primary/extended partition");
+                    continue;
+                }
+
+                uint64_t startBytes = 0;
+                uint64_t lenBytes = 0;
+                uint64_t endBytes = 0;
+                if (!detail::SafeMul(startLba64, sectorSize, startBytes) ||
+                    !detail::SafeMul(secCount64, sectorSize, lenBytes) ||
+                    !detail::SafeAdd(startBytes, lenBytes, endBytes) ||
+                    endBytes > virtualSize) {
+                    info.mbrHasOutOfBoundsPartitions = true;
+                    info.validationErrors.push_back(
+                        "MBR slot " + std::to_string(e.slot) + " byte extent overflow");
+                    continue;
+                }
+
+                primaryExtents.emplace_back(startLba64, secCount64);
+
+                if (detail::IsExtendedMbrType(e.sysId)) {
+                    if (foundExtended) {
+                        info.mbrHasOverlappingPartitions = true;
+                        info.validationErrors.push_back(
+                            "Multiple MBR Extended Partitions found (slot " + std::to_string(e.slot) + " ignored)");
+                        continue;
+                    }
+                    foundExtended = true;
+                    extBaseLba = startLba64;
+                    extSectorCount = secCount64;
+                    extEndLba = startLba64 + secCount64;
+                    info.hasExtendedPartition = true;
+                    info.extendedStartLba = extBaseLba;
+                    info.extendedSectorCount = extSectorCount;
+                    continue;
+                }
 
                 VirtualPartition vp{};
                 vp.index = partIdx++;
-                vp.startSector = startLba;
-                vp.sectorCount = sectorCount;
-                vp.startOffsetBytes = static_cast<uint64_t>(startLba) * sectorSize;
-                vp.lengthBytes = static_cast<uint64_t>(sectorCount) * sectorSize;
-                vp.mbrType = sysId;
+                vp.startSector = startLba64;
+                vp.sectorCount = secCount64;
+                vp.startOffsetBytes = startBytes;
+                vp.lengthBytes = lenBytes;
+                vp.mbrType = e.sysId;
                 vp.isGpt = false;
+                vp.isLogical = false;
 
                 ProbePartitionFilesystem(vp);
                 info.partitions.push_back(std::move(vp));
+            }
+
+            // Walk Extended Boot Record (EBR) chain with strict cycle/self-loop & depth cap guards
+            if (foundExtended) {
+                std::set<uint64_t> visitedEbrLbas;
+                std::vector<std::pair<uint64_t, uint64_t>> logicalExtents;
+                uint64_t currentEbrLba = extBaseLba;
+                uint32_t logicalIdx = 5U;
+                std::vector<uint8_t> ebrSector(sectorSize, 0);
+
+                while (true) {
+                    if (info.ebrChainDepth >= MAX_EBR_CHAIN_DEPTH) {
+                        info.ebrChainTruncated = true;
+                        info.validationErrors.push_back(
+                            "EBR chain exceeded maximum depth cap (" + std::to_string(MAX_EBR_CHAIN_DEPTH) + ")");
+                        break;
+                    }
+                    if (visitedEbrLbas.find(currentEbrLba) != visitedEbrLbas.end()) {
+                        info.ebrCycleDetected = true;
+                        info.validationErrors.push_back(
+                            "EBR chain cycle detected revisiting LBA " + std::to_string(currentEbrLba));
+                        break;
+                    }
+                    if (currentEbrLba < extBaseLba || currentEbrLba >= extEndLba || currentEbrLba >= totalSectors) {
+                        info.mbrHasOutOfBoundsPartitions = true;
+                        info.validationErrors.push_back(
+                            "EBR sector LBA " + std::to_string(currentEbrLba) + " lies outside Extended Partition container");
+                        break;
+                    }
+
+                    uint64_t ebrByteOff = 0;
+                    if (!detail::SafeMul(currentEbrLba, sectorSize, ebrByteOff) ||
+                        !ReadBytes(ebrByteOff, ebrSector.size(), ebrSector.data())) {
+                        info.mbrHasOutOfBoundsPartitions = true;
+                        info.validationErrors.push_back(
+                            "Failed to read EBR sector at LBA " + std::to_string(currentEbrLba));
+                        break;
+                    }
+
+                    visitedEbrLbas.insert(currentEbrLba);
+                    ++info.ebrChainDepth;
+
+                    if (ebrSector[510] != 0x55U || ebrSector[511] != 0xAAU) {
+                        info.ebrInvalidSignature = true;
+                        info.validationErrors.push_back(
+                            "Invalid EBR boot signature (0x55AA expected) at LBA " + std::to_string(currentEbrLba));
+                        break;
+                    }
+
+                    // Warn if non-standard EBR slots 2 or 3 contain non-zero bytes
+                    bool extraEbrSlotsNonZero = false;
+                    for (size_t b = 478; b < 510; ++b) {
+                        if (ebrSector[b] != 0U) {
+                            extraEbrSlotsNonZero = true;
+                            break;
+                        }
+                    }
+                    if (extraEbrSlotsNonZero) {
+                        info.validationWarnings.push_back(
+                            "Non-zero reserved EBR slots 2/3 at LBA " + std::to_string(currentEbrLba));
+                    }
+
+                    // EBR Slot 0: Logical partition (relative to currentEbrLba)
+                    const uint8_t logSysId = ebrSector[446 + 4];
+                    uint32_t logRelStart = 0;
+                    uint32_t logSecCount = 0;
+                    std::memcpy(&logRelStart, ebrSector.data() + 446 + 8, sizeof(logRelStart));
+                    std::memcpy(&logSecCount, ebrSector.data() + 446 + 12, sizeof(logSecCount));
+
+                    if (logSysId != 0U) {
+                        if (!detail::ValidateMbrChsTuple(ebrSector.data() + 446 + 1) ||
+                            !detail::ValidateMbrChsTuple(ebrSector.data() + 446 + 5)) {
+                            info.mbrHasInvalidChs = true;
+                            info.validationErrors.push_back(
+                                "EBR slot 0 at LBA " + std::to_string(currentEbrLba) + " contains malformed CHS geometry");
+                        }
+
+                        uint64_t logStartLba = 0;
+                        uint64_t logEndLba = 0;
+                        uint64_t logStartBytes = 0;
+                        uint64_t logLenBytes = 0;
+                        uint64_t logEndBytes = 0;
+                        if (logSysId == 0xEEU || detail::IsExtendedMbrType(logSysId)) {
+                            info.mbrHasOutOfBoundsPartitions = true;
+                            info.validationErrors.push_back(
+                                "EBR slot 0 at LBA " + std::to_string(currentEbrLba) +
+                                " has illegal extended/protective partition type");
+                        } else if (logRelStart == 0U || logSecCount == 0U ||
+                                   !detail::SafeAdd(currentEbrLba, static_cast<uint64_t>(logRelStart), logStartLba) ||
+                                   !detail::SafeAdd(logStartLba, static_cast<uint64_t>(logSecCount), logEndLba) ||
+                                   logStartLba <= currentEbrLba ||
+                                   logEndLba > extEndLba ||
+                                   logEndLba > totalSectors ||
+                                   !detail::SafeMul(logStartLba, sectorSize, logStartBytes) ||
+                                   !detail::SafeMul(static_cast<uint64_t>(logSecCount), sectorSize, logLenBytes) ||
+                                   !detail::SafeAdd(logStartBytes, logLenBytes, logEndBytes) ||
+                                   logEndBytes > virtualSize) {
+                            info.mbrHasOutOfBoundsPartitions = true;
+                            info.validationErrors.push_back(
+                                "EBR logical partition at EBR LBA " + std::to_string(currentEbrLba) +
+                                " exceeds Extended Partition container or overlaps EBR sector");
+                        } else {
+                            bool overlaps = false;
+                            for (const auto& prev : logicalExtents) {
+                                if (detail::RangesOverlapU64(prev.first, prev.second, logStartLba, logSecCount)) {
+                                    overlaps = true;
+                                    break;
+                                }
+                            }
+                            if (!overlaps) {
+                                for (const uint64_t visEbr : visitedEbrLbas) {
+                                    if (visEbr >= logStartLba && visEbr < logEndLba) {
+                                        overlaps = true;
+                                        break;
+                                    }
+                                }
+                            }
+                            if (overlaps) {
+                                info.mbrHasOverlappingPartitions = true;
+                                info.validationErrors.push_back(
+                                    "EBR logical partition at LBA " + std::to_string(logStartLba) +
+                                    " overlaps another logical partition or EBR sector");
+                            } else {
+                                VirtualPartition vp{};
+                                vp.index = logicalIdx++;
+                                vp.startSector = logStartLba;
+                                vp.sectorCount = logSecCount;
+                                vp.startOffsetBytes = logStartBytes;
+                                vp.lengthBytes = logLenBytes;
+                                vp.mbrType = logSysId;
+                                vp.isGpt = false;
+                                vp.isLogical = true;
+                                vp.ebrLba = currentEbrLba;
+
+                                ProbePartitionFilesystem(vp);
+                                logicalExtents.emplace_back(logStartLba, static_cast<uint64_t>(logSecCount));
+                                info.partitions.push_back(std::move(vp));
+                            }
+                        }
+                    }
+
+                    // EBR Slot 1: Next EBR Link (relative to extBaseLba per DOS/MBR EBR spec)
+                    const uint8_t nextSysId = ebrSector[462 + 4];
+                    uint32_t nextRelStart = 0;
+                    uint32_t nextSecCount = 0;
+                    std::memcpy(&nextRelStart, ebrSector.data() + 462 + 8, sizeof(nextRelStart));
+                    std::memcpy(&nextSecCount, ebrSector.data() + 462 + 12, sizeof(nextSecCount));
+
+                    if (nextSysId == 0U && nextRelStart == 0U && nextSecCount == 0U) {
+                        break; // Clean end of EBR chain
+                    }
+
+                    if (!detail::ValidateMbrChsTuple(ebrSector.data() + 462 + 1) ||
+                        !detail::ValidateMbrChsTuple(ebrSector.data() + 462 + 5)) {
+                        info.mbrHasInvalidChs = true;
+                        info.validationErrors.push_back(
+                            "EBR link slot 1 at LBA " + std::to_string(currentEbrLba) + " contains malformed CHS geometry");
+                    }
+
+                    if (!detail::IsExtendedMbrType(nextSysId)) {
+                        info.mbrHasOutOfBoundsPartitions = true;
+                        info.validationErrors.push_back(
+                            "EBR link slot 1 at LBA " + std::to_string(currentEbrLba) +
+                            " has non-extended partition type");
+                        break;
+                    }
+
+                    if (nextRelStart == 0U) {
+                        info.ebrCycleDetected = true;
+                        info.validationErrors.push_back(
+                            "EBR self-loop/cycle detected: link relStart == 0 points back to extended base LBA " +
+                            std::to_string(extBaseLba));
+                        break;
+                    }
+
+                    uint64_t nextEbrLba = 0;
+                    if (!detail::SafeAdd(extBaseLba, static_cast<uint64_t>(nextRelStart), nextEbrLba)) {
+                        info.mbrHasOutOfBoundsPartitions = true;
+                        info.validationErrors.push_back("EBR next link LBA addition overflow");
+                        break;
+                    }
+
+                    if (nextEbrLba == currentEbrLba || visitedEbrLbas.find(nextEbrLba) != visitedEbrLbas.end()) {
+                        info.ebrCycleDetected = true;
+                        info.validationErrors.push_back(
+                            "EBR cycle/self-loop detected: LBA " + std::to_string(currentEbrLba) +
+                            " links to visited LBA " + std::to_string(nextEbrLba));
+                        break;
+                    }
+
+                    if (nextEbrLba < extBaseLba || nextEbrLba >= extEndLba || nextEbrLba >= totalSectors) {
+                        info.mbrHasOutOfBoundsPartitions = true;
+                        info.validationErrors.push_back(
+                            "EBR next link LBA " + std::to_string(nextEbrLba) +
+                            " lies outside Extended Partition container");
+                        break;
+                    }
+
+                    if (nextSecCount > 0U) {
+                        uint64_t nextSpanEnd = 0;
+                        if (!detail::SafeAdd(nextEbrLba, static_cast<uint64_t>(nextSecCount), nextSpanEnd) ||
+                            nextSpanEnd > extEndLba || nextSpanEnd > totalSectors) {
+                            info.mbrHasOutOfBoundsPartitions = true;
+                            info.validationErrors.push_back(
+                                "EBR next link span at LBA " + std::to_string(nextEbrLba) +
+                                " exceeds Extended Partition container");
+                            break;
+                        }
+                    }
+
+                    bool nextInsideLogical = false;
+                    for (const auto& le : logicalExtents) {
+                        if (nextEbrLba >= le.first && nextEbrLba < le.first + le.second) {
+                            nextInsideLogical = true;
+                            break;
+                        }
+                    }
+                    if (nextInsideLogical) {
+                        info.mbrHasOverlappingPartitions = true;
+                        info.validationErrors.push_back(
+                            "EBR next link LBA " + std::to_string(nextEbrLba) +
+                            " overlaps an existing logical partition");
+                        break;
+                    }
+
+                    currentEbrLba = nextEbrLba;
+                }
             }
         }
 
@@ -655,15 +1303,29 @@ public:
             outReport.errors.push_back("EOF boundary clip or post-EOF stream recovery failed");
         }
 
-        // 3. Partition table & GPT CRC32 verification (including Primary -> Backup failover status)
+        // 3. Partition table & GPT CRC32 verification (including Primary -> Backup failover, Hybrid & EBR validation)
         outReport.partitionTable = InspectPartitionTable();
         outReport.partitionTableChecked = true;
         const auto& pt = outReport.partitionTable;
 
+        for (const auto& w : pt.validationWarnings) {
+            outReport.warnings.push_back(w);
+        }
+        for (const auto& e : pt.validationErrors) {
+            outReport.errors.push_back(e);
+        }
+        if (pt.mbrHasOutOfBoundsPartitions || pt.mbrHasOverlappingPartitions || pt.mbrHasInvalidChs ||
+            pt.ebrCycleDetected || pt.ebrChainTruncated || pt.ebrInvalidSignature ||
+            pt.gptHasOutOfBoundsPartitions || pt.gptHasOverlappingPartitions) {
+            outReport.partitionBoundsValid = false;
+        }
+
         if (pt.hasProtectiveMbr && !pt.gptHeaderValid) {
             outReport.gptCrcValid = false;
             outReport.errors.push_back(
-                "Protective MBR (0xEE) present, but both Primary (LBA 1) and Backup GPT headers are missing or corrupted");
+                pt.hasHybridMbr
+                    ? "Hybrid GPT/MBR detected (0xEE + legacy MBR entries), but both Primary (LBA 1) and Backup GPT headers are missing or corrupted"
+                    : "Protective MBR (0xEE) present, but both Primary (LBA 1) and Backup GPT headers are missing or corrupted");
         } else if (pt.gptHeaderValid) {
             if (pt.gptUsedBackupFallback) {
                 outReport.gptCrcValid = false;
@@ -1101,8 +1763,9 @@ public:
 
             // Grow Dynamic VHD on demand when writing into an unallocated/sparse block
             if (m_Bat[static_cast<size_t>(blockIdx)] == 0xFFFFFFFFU) {
-                const uint64_t minBlockStart = std::max<uint64_t>(
-                    1536ULL, m_BatOffset + static_cast<uint64_t>(m_Bat.size()) * sizeof(uint32_t));
+                const uint64_t batEnd = m_BatOffset + static_cast<uint64_t>(m_Bat.size()) * sizeof(uint32_t);
+                const uint64_t dynEnd = m_DynOffset + sizeof(VhdDynamicHeader);
+                const uint64_t minBlockStart = std::max<uint64_t>({1536ULL, batEnd, dynEnd});
                 const uint64_t rawBase = (m_HasTrailingFooter && m_BackingFileSize >= 512ULL)
                     ? (m_BackingFileSize - 512ULL)
                     : m_BackingFileSize;
@@ -1147,6 +1810,7 @@ public:
             }
 
             if (m_CachedBitmapBlockIdx != blockIdx) {
+                m_File.flush();
                 m_CachedBitmap.assign(static_cast<size_t>(bitmapBytesTotal), 0);
                 m_File.clear();
                 m_File.seekg(static_cast<std::streamoff>(blockBaseOffset), std::ios::beg);
@@ -1289,6 +1953,10 @@ private:
         }
 
         if (diskType == static_cast<uint32_t>(VhdDiskType::Fixed)) {
+            if (!m_HasTrailingFooter) {
+                if (outError) *outError = "Fixed VHD requires a valid trailing footer at end of file";
+                return false;
+            }
             if (m_VirtualSize > fileSize - 512ULL) {
                 if (outError) *outError = "Fixed VHD virtual size exceeds backing file payload";
                 return false;
@@ -1301,10 +1969,12 @@ private:
             m_Format = VirtualDiskFormat::VhdDynamic;
             const uint64_t dynOffset = SwapBe64(footer.dataOffset);
             if (fileSize < 1536ULL || dynOffset < 512ULL ||
-                dynOffset == 0xFFFFFFFFFFFFFFFFULL || dynOffset > fileSize - 1024ULL) {
+                dynOffset == 0xFFFFFFFFFFFFFFFFULL || dynOffset > fileSize - 1024ULL ||
+                (m_HasTrailingFooter && detail::RangesOverlapU64(dynOffset, sizeof(VhdDynamicHeader), fileSize - 512ULL, 512ULL))) {
                 if (outError) *outError = "Invalid dynamic VHD header offset";
                 return false;
             }
+            m_DynOffset = dynOffset;
 
             VhdDynamicHeader dyn{};
             m_File.clear();
@@ -1354,6 +2024,8 @@ private:
             uint64_t maxCoveredBytes = 0;
             if (maxEntries == 0 || maxEntries > MAX_VHD_BAT_ENTRIES ||
                 batOffset < 512ULL || batOffset > fileSize || batBytes > fileSize - batOffset ||
+                detail::RangesOverlapU64(batOffset, batBytes, dynOffset, sizeof(VhdDynamicHeader)) ||
+                (m_HasTrailingFooter && detail::RangesOverlapU64(batOffset, batBytes, fileSize - 512ULL, 512ULL)) ||
                 !detail::SafeMul(maxEntries, m_BlockSize, maxCoveredBytes) ||
                 m_VirtualSize > maxCoveredBytes) {
                 if (outError) *outError = "Corrupted VHD BAT table configuration";
@@ -1371,12 +2043,17 @@ private:
             }
 
             // Convert BAT entries from Big-Endian to Host and verify allocated offsets lie within file
+            // without overlapping VHD header, dynamic header, BAT, or trailing footer
             for (auto& entry : m_Bat) {
                 entry = SwapBe32(entry);
                 if (entry != 0xFFFFFFFFU) {
                     const uint64_t blockBase = static_cast<uint64_t>(entry) * 512ULL;
-                    if (entry == 0U || blockBase > fileSize || blockTotalBytes > (fileSize - blockBase)) {
-                        if (outError) *outError = "Corrupted VHD BAT entry points out of bounds";
+                    if (entry == 0U || blockBase > fileSize || blockTotalBytes > (fileSize - blockBase) ||
+                        detail::RangesOverlapU64(blockBase, blockTotalBytes, 0ULL, 512ULL) ||
+                        detail::RangesOverlapU64(blockBase, blockTotalBytes, dynOffset, sizeof(VhdDynamicHeader)) ||
+                        detail::RangesOverlapU64(blockBase, blockTotalBytes, batOffset, batBytes) ||
+                        (m_HasTrailingFooter && detail::RangesOverlapU64(blockBase, blockTotalBytes, fileSize - 512ULL, 512ULL))) {
+                        if (outError) *outError = "Corrupted VHD BAT entry points out of bounds or overlaps metadata";
                         return false;
                     }
                 }
@@ -1394,6 +2071,7 @@ private:
     VirtualDiskFormat     m_Format{VirtualDiskFormat::Unknown};
     uint64_t              m_VirtualSize{0};
     uint64_t              m_BackingFileSize{0};
+    uint64_t              m_DynOffset{512};
     uint64_t              m_BatOffset{0};
     uint32_t              m_BlockSize{2097152};
     uint32_t              m_BitmapSizeSectors{1};
@@ -1447,16 +2125,17 @@ public:
     }
 
     bool VerifyContainerHeader(std::string& outNote, bool& outChecksumChecked, bool& outChecksumValid) const override {
-        outChecksumChecked = m_RegionChecksumPresent;
-        outChecksumValid = !m_RegionChecksumPresent || m_RegionChecksumValid;
+        outChecksumChecked = m_RegionChecksumPresent || m_HeaderChecksumPresent;
+        outChecksumValid = (!m_RegionChecksumPresent || m_RegionChecksumValid) &&
+                           (!m_HeaderChecksumPresent || m_HeaderChecksumValid);
         if (!outChecksumValid) {
-            outNote = "VHDX region table CRC32C checksum mismatch";
+            outNote = "VHDX header or region table CRC32C checksum mismatch";
             return false;
         }
-        outNote = m_RegionChecksumPresent
-            ? "VHDX region table CRC32C checksum verified"
+        outNote = outChecksumChecked
+            ? "VHDX header/region table CRC32C checksum verified"
             : "VHDX metadata & BAT geometry validated";
-        return m_VirtualSize > 0 && m_BlockSize >= m_LogicalSectorSize;
+        return m_VirtualSize > 0 && m_BlockSize >= 1048576U;
     }
 
     bool ReadBytes(uint64_t byteOffset, size_t length, void* outBuffer) override {
@@ -1496,7 +2175,7 @@ public:
                 const uint32_t state = static_cast<uint32_t>(batEntry & 0x7ULL);
                 const uint64_t fileOffsetMB = batEntry >> 20;
 
-                if (state == VhdxBlockFullyPresent || state == VhdxBlockPartiallyPresent) {
+                if (state == VhdxBlockFullyPresent) {
                     uint64_t blockBase = 0;
                     uint64_t blockFileOffset = 0;
                     uint64_t readEnd = 0;
@@ -1564,7 +2243,10 @@ public:
             uint32_t state = static_cast<uint32_t>(batEntry & 0x7ULL);
 
             // Allocate a new 1 MiB-aligned payload block on demand when writing to a sparse block
-            if (state != VhdxBlockFullyPresent && state != VhdxBlockPartiallyPresent) {
+            if (state != VhdxBlockFullyPresent) {
+                if (state == 4U || state == 5U || state == VhdxBlockPartiallyPresent) {
+                    return false;
+                }
                 uint64_t newBlockOff = 0;
                 uint64_t newEndOff = 0;
                 if (!detail::AlignUp(std::max<uint64_t>(m_BackingFileSize, 1048576ULL), 1048576ULL, newBlockOff) ||
@@ -1647,6 +2329,31 @@ private:
             return false;
         }
 
+        // 1b. Optional VHDX Header 1/2 (0x10000 / 0x20000) CRC32C validation when populated
+        for (uint64_t hdrOff : {0x10000ULL, 0x20000ULL}) {
+            if (fileSize >= hdrOff + sizeof(VhdxHeader)) {
+                std::vector<uint8_t> hBuf(sizeof(VhdxHeader), 0);
+                m_File.clear();
+                m_File.seekg(static_cast<std::streamoff>(hdrOff), std::ios::beg);
+                m_File.read(reinterpret_cast<char*>(hBuf.data()), static_cast<std::streamsize>(hBuf.size()));
+                if (m_File.gcount() == static_cast<std::streamsize>(hBuf.size()) &&
+                    std::memcmp(hBuf.data(), VHDX_HEADER_SIGNATURE, 4) == 0) {
+                    uint32_t storedHdrCsum = 0;
+                    std::memcpy(&storedHdrCsum, hBuf.data() + 4, sizeof(storedHdrCsum));
+                    if (storedHdrCsum != 0U) {
+                        m_HeaderChecksumPresent = true;
+                        static constexpr uint8_t kZero4[4]{0, 0, 0, 0};
+                        uint32_t crc = titanhub::ComputeCrc32cRaw(hBuf.data(), 4U, 0xFFFFFFFFU);
+                        crc = titanhub::ComputeCrc32cRaw(kZero4, 4U, crc);
+                        crc = titanhub::ComputeCrc32cRaw(hBuf.data() + 8U, hBuf.size() - 8U, crc);
+                        if (~crc != storedHdrCsum) {
+                            m_HeaderChecksumValid = false;
+                        }
+                    }
+                }
+            }
+        }
+
         // 2. Read Region Table Header at 192KB (offset 0x30000) or fallback 256KB (offset 0x40000)
         std::vector<uint8_t> regionBuf(65536, 0);
         m_File.clear();
@@ -1715,15 +2422,20 @@ private:
             if (outError) *outError = "Missing BAT or Metadata region in VHDX";
             return false;
         }
-        if (metaLength < sizeof(VhdxMetadataTableHeader) || metaLength > MAX_VHDX_META_LENGTH ||
+        if (metaOffset < 0x50000ULL || metaLength < sizeof(VhdxMetadataTableHeader) ||
+            metaLength > MAX_VHDX_META_LENGTH ||
             metaOffset > fileSize || static_cast<uint64_t>(metaLength) > fileSize - metaOffset) {
             if (outError) *outError = "Invalid or out-of-bounds VHDX metadata region";
             return false;
         }
-        if (batLength < sizeof(uint64_t) || (batLength % sizeof(uint64_t)) != 0 ||
+        if (batOffset < 0x50000ULL || batLength < sizeof(uint64_t) || (batLength % sizeof(uint64_t)) != 0 ||
             batLength > MAX_VHDX_BAT_LENGTH ||
             batOffset > fileSize || static_cast<uint64_t>(batLength) > fileSize - batOffset) {
             if (outError) *outError = "Invalid or out-of-bounds VHDX BAT region";
+            return false;
+        }
+        if (detail::RangesOverlapU64(batOffset, batLength, metaOffset, metaLength)) {
+            if (outError) *outError = "VHDX BAT and Metadata regions overlap";
             return false;
         }
         m_BatOffset = batOffset;
@@ -1764,7 +2476,7 @@ private:
 
             // 64-bit bounds check kills 32-bit wraparound heap over-read
             const uint64_t itemEnd = static_cast<uint64_t>(item.offset) + static_cast<uint64_t>(item.length);
-            if (itemEnd > metaBuf.size()) {
+            if ((item.length > 0U && item.offset < sizeof(VhdxMetadataTableHeader)) || itemEnd > metaBuf.size()) {
                 if (outError) *outError = "Corrupted VHDX metadata item bounds";
                 return false;
             }
@@ -1796,8 +2508,8 @@ private:
             if (outError) *outError = "VHDX virtual disk size is not aligned to logical sector size";
             return false;
         }
-        if (m_BlockSize < m_LogicalSectorSize || m_BlockSize > (256U * 1024U * 1024U) || !detail::IsPowerOfTwo(m_BlockSize)) {
-            if (outError) *outError = "Invalid VHDX block size (must be non-zero power of 2 <= 256 MiB)";
+        if (m_BlockSize < 1048576U || m_BlockSize > (256U * 1024U * 1024U) || !detail::IsPowerOfTwo(m_BlockSize)) {
+            if (outError) *outError = "Invalid VHDX block size (must be power of 2 in 1 MiB..256 MiB)";
             return false;
         }
 
@@ -1828,11 +2540,11 @@ private:
             }
             const uint64_t entry = m_Bat[idx];
             const uint32_t state = static_cast<uint32_t>(entry & 0x7ULL);
-            if (state == 4U || state == 5U) {
-                if (outError) *outError = "Corrupted VHDX BAT entry (invalid reserved payload state)";
+            if (state == 4U || state == 5U || state == VhdxBlockPartiallyPresent) {
+                if (outError) *outError = "Corrupted VHDX BAT entry (invalid or unsupported payload state)";
                 return false;
             }
-            if (state == VhdxBlockFullyPresent || state == VhdxBlockPartiallyPresent) {
+            if (state == VhdxBlockFullyPresent) {
                 const uint64_t fileOffsetMB = entry >> 20;
                 uint64_t blockOff = 0;
                 uint64_t blockEnd = 0;
@@ -1840,8 +2552,11 @@ private:
                     !detail::SafeMul(fileOffsetMB, 1048576ULL, blockOff) ||
                     !detail::SafeAdd(blockOff, m_BlockSize, blockEnd) ||
                     blockEnd > fileSize ||
-                    !detail::FitsStreamOff(blockEnd)) {
-                    if (outError) *outError = "Corrupted VHDX BAT entry points outside backing file";
+                    !detail::FitsStreamOff(blockEnd) ||
+                    detail::RangesOverlapU64(blockOff, m_BlockSize, 0ULL, 0x50000ULL) ||
+                    detail::RangesOverlapU64(blockOff, m_BlockSize, batOffset, batLength) ||
+                    detail::RangesOverlapU64(blockOff, m_BlockSize, metaOffset, metaLength)) {
+                    if (outError) *outError = "Corrupted VHDX BAT entry points outside backing file or overlaps metadata";
                     return false;
                 }
             }
@@ -1863,6 +2578,8 @@ private:
     uint32_t              m_LogicalSectorSize{512};
     uint64_t              m_ChunkRatio{0};
     bool                  m_ReadWrite{false};
+    bool                  m_HeaderChecksumPresent{false};
+    bool                  m_HeaderChecksumValid{true};
     bool                  m_RegionChecksumPresent{false};
     bool                  m_RegionChecksumValid{true};
     std::vector<uint64_t> m_Bat;
@@ -2074,6 +2791,10 @@ private:
             return false;
         }
 
+        if ((hdr.version >> 16) != 1U) {
+            if (outError) *outError = "Unsupported VDI version (v1.x expected)";
+            return false;
+        }
         if (hdr.imageType != static_cast<uint32_t>(VdiImageType::NormalDynamic) &&
             hdr.imageType != static_cast<uint32_t>(VdiImageType::NormalFixed)) {
             if (outError) *outError = "Unsupported or invalid VDI imageType";
@@ -2154,7 +2875,7 @@ private:
             uint64_t blockEnd = 0;
             if (!detail::SafeMul(entry, blockStride, relOff) ||
                 !detail::SafeAdd(m_OffsetData, relOff, blockBase) ||
-                !detail::SafeAdd(blockBase, m_BlockSize, blockEnd) ||
+                !detail::SafeAdd(blockBase, blockStride, blockEnd) ||
                 blockEnd > fileSize ||
                 !detail::FitsStreamOff(blockEnd)) {
                 if (outError) *outError = "Corrupted VDI BAT entry points outside backing file";
@@ -2165,8 +2886,22 @@ private:
                 hasAllocated = true;
             }
         }
+        if (m_AllocatedBlocks > totalBlocks) {
+            if (outError) *outError = "Corrupted VDI header: allocatedBlocks exceeds totalBlocks";
+            return false;
+        }
         if (hasAllocated && m_AllocatedBlocks <= maxUsedSlot) {
             m_AllocatedBlocks = maxUsedSlot + 1U;
+        }
+        // Ensure m_AllocatedBlocks cannot point wildly beyond the backing file on sparse writes
+        if (m_AllocatedBlocks > 0U) {
+            uint64_t allocBytes = 0;
+            uint64_t allocEnd = 0;
+            if (!detail::SafeMul(m_AllocatedBlocks, blockStride, allocBytes) ||
+                !detail::SafeAdd(m_OffsetData, allocBytes, allocEnd) ||
+                allocEnd > fileSize) {
+                m_AllocatedBlocks = hasAllocated ? (maxUsedSlot + 1U) : 0U;
+            }
         }
 
         return true;
@@ -2279,11 +3014,15 @@ public:
                 std::memset(dst, 0, chunk);
             } else {
                 const uint64_t grainBase = static_cast<uint64_t>(grainSector) * 512ULL;
+                const uint64_t gdBytesTotal = static_cast<uint64_t>(m_Gd.size()) * sizeof(uint32_t);
                 uint64_t grainFileOffset = 0;
                 uint64_t readEnd = 0;
                 if (grainBase < 512ULL ||
                     grainBase > m_BackingFileSize ||
                     grainBytes > (m_BackingFileSize - grainBase) ||
+                    detail::RangesOverlapU64(grainBase, grainBytes, m_GdByteOffset, gdBytesTotal) ||
+                    (m_CachedGtOffset != std::numeric_limits<uint64_t>::max() &&
+                     detail::RangesOverlapU64(grainBase, grainBytes, m_CachedGtOffset, gtBytes)) ||
                     !detail::SafeAdd(grainBase, inGrainOffset, grainFileOffset) ||
                     !detail::SafeAdd(grainFileOffset, chunk, readEnd) ||
                     !detail::FitsStreamOff(readEnd)) {
@@ -2353,7 +3092,10 @@ public:
                 if (!detail::WriteExactAt(m_File, m_GdByteOffset + gdIdx * sizeof(uint32_t), &gtSec, sizeof(gtSec))) {
                     return false;
                 }
-                if (m_RgdByteOffset >= 512ULL && m_RgdByteOffset + (gdIdx + 1ULL) * sizeof(uint32_t) <= m_BackingFileSize) {
+                uint64_t rgdSlotEnd = 0;
+                if (m_RgdByteOffset >= 512ULL &&
+                    detail::SafeAdd(m_RgdByteOffset, (gdIdx + 1ULL) * sizeof(uint32_t), rgdSlotEnd) &&
+                    rgdSlotEnd <= m_BackingFileSize) {
                     (void)detail::WriteExactAt(m_File, m_RgdByteOffset + gdIdx * sizeof(uint32_t), &gtSec, sizeof(gtSec));
                 }
 
@@ -2368,6 +3110,7 @@ public:
                 if (gtOffset < 512ULL || gtOffset > m_BackingFileSize || gtBytes > (m_BackingFileSize - gtOffset)) {
                     return false;
                 }
+                m_File.flush();
                 m_CachedGt.assign(m_NumGTEsPerGT, 0);
                 m_File.clear();
                 m_File.seekg(static_cast<std::streamoff>(gtOffset), std::ios::beg);
@@ -2405,11 +3148,14 @@ public:
             }
 
             const uint64_t grainBase = static_cast<uint64_t>(grainSector) * 512ULL;
+            const uint64_t gdBytesTotal = static_cast<uint64_t>(m_Gd.size()) * sizeof(uint32_t);
             uint64_t writeOff = 0;
             uint64_t writeEnd = 0;
             if (grainBase < 512ULL ||
                 grainBase > m_BackingFileSize ||
                 grainBytes > (m_BackingFileSize - grainBase) ||
+                detail::RangesOverlapU64(grainBase, grainBytes, m_GdByteOffset, gdBytesTotal) ||
+                detail::RangesOverlapU64(grainBase, grainBytes, gtOffset, gtBytes) ||
                 !detail::SafeAdd(grainBase, inGrainOffset, writeOff) ||
                 !detail::SafeAdd(writeOff, chunk, writeEnd) ||
                 !detail::FitsStreamOff(writeEnd)) {
@@ -2517,7 +3263,8 @@ private:
 
         if (hdr.rgdOffset > 0 && hdr.rgdOffset < (std::numeric_limits<uint64_t>::max() / 512ULL)) {
             const uint64_t rgdOff = hdr.rgdOffset * 512ULL;
-            if (rgdOff >= 512ULL && rgdOff <= fileSize && gdBytes <= (fileSize - rgdOff)) {
+            if (rgdOff >= 512ULL && rgdOff <= fileSize && gdBytes <= (fileSize - rgdOff) &&
+                !detail::RangesOverlapU64(rgdOff, gdBytes, m_GdByteOffset, gdBytes)) {
                 m_RgdByteOffset = rgdOff;
             }
         }
@@ -2531,13 +3278,14 @@ private:
             return false;
         }
 
-        // Validate all allocated Grain Directory entries against file bounds
+        // Validate all allocated Grain Directory entries against file bounds & GD overlap
         const uint64_t gtBytes = static_cast<uint64_t>(m_NumGTEsPerGT) * sizeof(uint32_t);
         for (uint32_t gtSec : m_Gd) {
             if (gtSec == 0U) continue;
             const uint64_t gtOff = static_cast<uint64_t>(gtSec) * 512ULL;
-            if (gtOff < 512ULL || gtOff > fileSize || gtBytes > (fileSize - gtOff)) {
-                if (outError) *outError = "Corrupted VMDK grain directory entry points outside backing file";
+            if (gtOff < 512ULL || gtOff > fileSize || gtBytes > (fileSize - gtOff) ||
+                detail::RangesOverlapU64(gtOff, gtBytes, m_GdByteOffset, gdBytes)) {
+                if (outError) *outError = "Corrupted VMDK grain directory entry points outside backing file or overlaps GD";
                 return false;
             }
         }
@@ -2671,12 +3419,16 @@ public:
             if (clusterOffset == 0) {
                 std::memset(dst, 0, chunk);
             } else {
+                const uint64_t l1BytesTotal = static_cast<uint64_t>(m_L1Table.size()) * sizeof(uint64_t);
                 uint64_t fileOffset = 0;
                 uint64_t readEnd = 0;
                 if (clusterOffset < clusterSize ||
                     (clusterOffset % clusterSize) != 0ULL ||
                     clusterOffset > m_BackingFileSize ||
                     clusterSize > (m_BackingFileSize - clusterOffset) ||
+                    (l1BytesTotal > 0ULL && detail::RangesOverlapU64(clusterOffset, clusterSize, m_L1Offset, l1BytesTotal)) ||
+                    (m_CachedL2Offset != std::numeric_limits<uint64_t>::max() &&
+                     detail::RangesOverlapU64(clusterOffset, clusterSize, m_CachedL2Offset, clusterSize)) ||
                     !detail::SafeAdd(clusterOffset, inClusterOffset, fileOffset) ||
                     !detail::SafeAdd(fileOffset, chunk, readEnd) ||
                     !detail::FitsStreamOff(readEnd)) {
@@ -2791,6 +3543,7 @@ public:
                     clusterSize > (m_BackingFileSize - l2TableOffset)) {
                     return false;
                 }
+                m_File.flush();
                 m_CachedL2.assign(static_cast<size_t>(l2Entries), 0);
                 m_File.clear();
                 m_File.seekg(static_cast<std::streamoff>(l2TableOffset), std::ios::beg);
@@ -2840,12 +3593,15 @@ public:
                 clusterOffset = newClusterOff;
             }
 
+            const uint64_t l1BytesTotal = static_cast<uint64_t>(m_L1Table.size()) * sizeof(uint64_t);
             uint64_t writeOff = 0;
             uint64_t writeEnd = 0;
             if (clusterOffset < clusterSize ||
                 (clusterOffset % clusterSize) != 0ULL ||
                 clusterOffset > m_BackingFileSize ||
                 clusterSize > (m_BackingFileSize - clusterOffset) ||
+                (l1BytesTotal > 0ULL && detail::RangesOverlapU64(clusterOffset, clusterSize, m_L1Offset, l1BytesTotal)) ||
+                detail::RangesOverlapU64(clusterOffset, clusterSize, l2TableOffset, clusterSize) ||
                 !detail::SafeAdd(clusterOffset, inClusterOffset, writeOff) ||
                 !detail::SafeAdd(writeOff, chunk, writeEnd) ||
                 !detail::FitsStreamOff(writeEnd)) {
@@ -2902,9 +3658,34 @@ private:
             return false;
         }
 
+        if (version == 3U && fileSize >= 104ULL) {
+            uint8_t v3Ext[32]{};
+            m_File.clear();
+            m_File.seekg(72, std::ios::beg);
+            m_File.read(reinterpret_cast<char*>(v3Ext), sizeof(v3Ext));
+            if (m_File.gcount() == static_cast<std::streamsize>(sizeof(v3Ext))) {
+                uint64_t beIncompat = 0;
+                uint32_t beHdrLen = 0;
+                std::memcpy(&beIncompat, v3Ext + 0, sizeof(beIncompat));
+                std::memcpy(&beHdrLen, v3Ext + 28, sizeof(beHdrLen));
+                const uint64_t incompat = SwapBe64(beIncompat);
+                const uint32_t hdrLen = SwapBe32(beHdrLen);
+                if (hdrLen >= 104U && (incompat & ~0x3ULL) != 0ULL) {
+                    if (outError) *outError = "Unsupported QCOW2 v3 incompatible features";
+                    return false;
+                }
+            }
+        }
+
         const uint32_t cryptMethod = SwapBe32(hdr.cryptMethod);
         if (cryptMethod != 0U) {
             if (outError) *outError = "Encrypted QCOW2 images are not supported";
+            return false;
+        }
+
+        const uint32_t nbSnapshots = SwapBe32(hdr.nbSnapshots);
+        if (m_ReadWrite && nbSnapshots > 0U) {
+            if (outError) *outError = "Read-write mode is unsupported on QCOW2 images containing internal snapshots";
             return false;
         }
 
@@ -2912,7 +3693,8 @@ private:
         const uint32_t backingSz = SwapBe32(hdr.backingFileSize);
         if (backingSz > 0U) {
             uint64_t backingEnd = 0;
-            if (backingOff < sizeof(Qcow2Header) ||
+            if (backingSz > 65536U ||
+                backingOff < sizeof(Qcow2Header) ||
                 !detail::SafeAdd(backingOff, backingSz, backingEnd) ||
                 backingEnd > fileSize) {
                 if (outError) *outError = "Corrupted QCOW2 backing file descriptor bounds";
@@ -2969,8 +3751,9 @@ private:
                 if (l2Off != 0ULL) {
                     if (l2Off < clusterSize || (l2Off % clusterSize) != 0ULL ||
                         l2Off > fileSize || clusterSize > (fileSize - l2Off) ||
+                        detail::RangesOverlapU64(l2Off, clusterSize, l1Offset, l1Bytes) ||
                         !detail::FitsStreamOff(l2Off + clusterSize)) {
-                        if (outError) *outError = "Corrupted QCOW2 L1 entry points outside file or misaligned";
+                        if (outError) *outError = "Corrupted QCOW2 L1 entry points outside file, overlaps L1, or misaligned";
                         return false;
                     }
                 }
@@ -3098,8 +3881,9 @@ inline std::unique_ptr<IVirtualDisk> TryOpenVmdkFlatDescriptor(const std::filesy
 inline std::unique_ptr<IVirtualDisk> OpenVirtualDisk(const std::filesystem::path& path,
                                                      std::string* outError = nullptr,
                                                      bool readWrite = false) {
-    if (!std::filesystem::exists(path)) {
-        if (outError) *outError = "File not found: " + path.string();
+    std::error_code ec;
+    if (!std::filesystem::exists(path, ec) || std::filesystem::is_directory(path, ec)) {
+        if (outError) *outError = "File not found or is a directory: " + path.string();
         return nullptr;
     }
 
@@ -3207,6 +3991,394 @@ inline std::unique_ptr<IVirtualDisk> OpenVirtualDisk(const std::filesystem::path
 
     if (outError) *outError = "Unsupported virtual disk format or unrecognized signature.";
     return nullptr;
+}
+
+// ============================================================================
+// Virtual Disk Streaming Hasher, Creator & Multi-Container Converter
+// ============================================================================
+inline bool HashVirtualDisk(IVirtualDisk& disk,
+                            std::array<uint8_t, 32>& outSha256,
+                            uint32_t& outCrc32) {
+    outSha256.fill(0);
+    outCrc32 = 0U;
+    const uint64_t totalSize = disk.GetVirtualSize();
+    if (totalSize == 0ULL) return false;
+
+    Sha256Hasher sha;
+    uint32_t crc = 0xFFFFFFFFU;
+    std::vector<uint8_t> buf(65536U, 0);
+    uint64_t offset = 0;
+    while (offset < totalSize) {
+        const size_t chunk = static_cast<size_t>(std::min<uint64_t>(buf.size(), totalSize - offset));
+        if (!disk.ReadBytes(offset, chunk, buf.data())) {
+            return false;
+        }
+        sha.Update(buf.data(), chunk);
+        crc = ComputeCrc32Update(crc, buf.data(), chunk);
+        offset += chunk;
+    }
+    outSha256 = sha.Finalize();
+    outCrc32 = ~crc;
+    return true;
+}
+
+inline bool CreateEmptyVirtualDisk(const std::filesystem::path& path,
+                                   VirtualDiskFormat format,
+                                   uint64_t virtualSizeBytes,
+                                   std::string* outError = nullptr,
+                                   uint32_t blockOrClusterSize = 0U) {
+    if (virtualSizeBytes == 0ULL || (virtualSizeBytes % 512ULL) != 0ULL ||
+        !detail::FitsStreamOff(virtualSizeBytes)) {
+        if (outError) *outError = "virtualSizeBytes must be a non-zero multiple of 512 bytes";
+        return false;
+    }
+
+    auto writeAll = [&](const std::vector<uint8_t>& bytes) -> bool {
+        std::ofstream out(path, std::ios::binary | std::ios::trunc);
+        if (!out.is_open()) {
+            if (outError) *outError = "Failed to create virtual disk file: " + path.string();
+            return false;
+        }
+        if (!bytes.empty()) {
+            out.write(reinterpret_cast<const char*>(bytes.data()), static_cast<std::streamsize>(bytes.size()));
+        }
+        out.flush();
+        if (!out.good()) {
+            if (outError) *outError = "Failed writing initial container headers: " + path.string();
+            return false;
+        }
+        return true;
+    };
+
+    switch (format) {
+        case VirtualDiskFormat::RawImage: {
+            std::fstream out(path, std::ios::binary | std::ios::out | std::ios::trunc);
+            if (!out.is_open()) {
+                if (outError) *outError = "Failed to create raw disk image: " + path.string();
+                return false;
+            }
+            if (!detail::WriteZeroRegion(out, 0ULL, virtualSizeBytes)) {
+                if (outError) *outError = "Failed zero-initializing raw disk image";
+                return false;
+            }
+            out.flush();
+            return static_cast<bool>(out);
+        }
+
+        case VirtualDiskFormat::VhdFixed: {
+            std::fstream out(path, std::ios::binary | std::ios::out | std::ios::trunc);
+            if (!out.is_open()) {
+                if (outError) *outError = "Failed to create Fixed VHD: " + path.string();
+                return false;
+            }
+            if (!detail::WriteZeroRegion(out, 0ULL, virtualSizeBytes)) {
+                if (outError) *outError = "Failed zero-initializing Fixed VHD payload";
+                return false;
+            }
+            VhdFooter ftr{};
+            std::memcpy(ftr.cookie, VHD_COOKIE_FOOTER, 8);
+            ftr.features = SwapBe32(0x00000002U);
+            ftr.fileFormatVersion = SwapBe32(0x00010000U);
+            ftr.dataOffset = 0xFFFFFFFFFFFFFFFFULL;
+            ftr.originalSize = SwapBe64(virtualSizeBytes);
+            ftr.currentSize = SwapBe64(virtualSizeBytes);
+            ftr.diskType = SwapBe32(static_cast<uint32_t>(VhdDiskType::Fixed));
+            const uint32_t csum = ComputeVhdChecksum(
+                reinterpret_cast<const uint8_t*>(&ftr), sizeof(ftr), offsetof(VhdFooter, checksum));
+            ftr.checksum = SwapBe32(csum);
+            if (!detail::WriteExactAt(out, virtualSizeBytes, &ftr, sizeof(ftr))) {
+                if (outError) *outError = "Failed writing Fixed VHD footer";
+                return false;
+            }
+            out.flush();
+            return static_cast<bool>(out);
+        }
+
+        case VirtualDiskFormat::VhdDynamic: {
+            const uint32_t blockSize = (blockOrClusterSize != 0U) ? blockOrClusterSize : (2U * 1024U * 1024U);
+            if (blockSize < 512U || blockSize > (256U * 1024U * 1024U) || !detail::IsPowerOfTwo(blockSize)) {
+                if (outError) *outError = "Invalid Dynamic VHD blockSize";
+                return false;
+            }
+            const uint64_t numBlocks64 = (virtualSizeBytes + blockSize - 1ULL) / blockSize;
+            if (numBlocks64 == 0ULL || numBlocks64 > 1048576ULL) {
+                if (outError) *outError = "Dynamic VHD block count out of supported range";
+                return false;
+            }
+            const uint32_t numBlocks = static_cast<uint32_t>(numBlocks64);
+            uint64_t batPaddedBytes = 0;
+            if (!detail::AlignUp(static_cast<uint64_t>(numBlocks) * sizeof(uint32_t), 512ULL, batPaddedBytes)) {
+                return false;
+            }
+            const uint64_t footerOff = 1536ULL + batPaddedBytes;
+            std::vector<uint8_t> initBuf(static_cast<size_t>(footerOff + 512ULL), 0);
+
+            VhdFooter ftr{};
+            std::memcpy(ftr.cookie, VHD_COOKIE_FOOTER, 8);
+            ftr.features = SwapBe32(0x00000002U);
+            ftr.fileFormatVersion = SwapBe32(0x00010000U);
+            ftr.dataOffset = SwapBe64(512ULL);
+            ftr.originalSize = SwapBe64(virtualSizeBytes);
+            ftr.currentSize = SwapBe64(virtualSizeBytes);
+            ftr.diskType = SwapBe32(static_cast<uint32_t>(VhdDiskType::Dynamic));
+            const uint32_t fCsum = ComputeVhdChecksum(
+                reinterpret_cast<const uint8_t*>(&ftr), sizeof(ftr), offsetof(VhdFooter, checksum));
+            ftr.checksum = SwapBe32(fCsum);
+            std::memcpy(initBuf.data(), &ftr, sizeof(ftr));
+            std::memcpy(initBuf.data() + footerOff, &ftr, sizeof(ftr));
+
+            VhdDynamicHeader dyn{};
+            std::memcpy(dyn.cookie, VHD_COOKIE_DYNAMIC, 8);
+            dyn.dataOffset = 0xFFFFFFFFFFFFFFFFULL;
+            dyn.tableOffset = SwapBe64(1536ULL);
+            dyn.headerVersion = SwapBe32(0x00010000U);
+            dyn.maxTableEntries = SwapBe32(numBlocks);
+            dyn.blockSize = SwapBe32(blockSize);
+            const uint32_t dCsum = ComputeVhdChecksum(
+                reinterpret_cast<const uint8_t*>(&dyn), sizeof(dyn), offsetof(VhdDynamicHeader, checksum));
+            dyn.checksum = SwapBe32(dCsum);
+            std::memcpy(initBuf.data() + 512, &dyn, sizeof(dyn));
+            std::memset(initBuf.data() + 1536, 0xFF, static_cast<size_t>(batPaddedBytes));
+            return writeAll(initBuf);
+        }
+
+        case VirtualDiskFormat::VhdxDynamic: {
+            const uint32_t blockSize = (blockOrClusterSize != 0U) ? blockOrClusterSize : (1024U * 1024U);
+            if (blockSize < 1048576U || blockSize > (256U * 1024U * 1024U) || !detail::IsPowerOfTwo(blockSize)) {
+                if (outError) *outError = "Invalid VHDX blockSize (must be power of 2 in 1 MiB..256 MiB)";
+                return false;
+            }
+            const uint32_t sectorSize = 512U;
+            const uint64_t chunkRatio = ((1ULL << 23) * sectorSize) / blockSize;
+            const uint64_t payloadBlocks = (virtualSizeBytes + blockSize - 1ULL) / blockSize;
+            const uint64_t totalBatEntries = payloadBlocks + (payloadBlocks / chunkRatio) + 1ULL;
+            uint64_t batLen64 = 0;
+            if (!detail::AlignUp(totalBatEntries * sizeof(uint64_t), 65536ULL, batLen64) ||
+                batLen64 > (1024ULL * 1024ULL)) {
+                if (outError) *outError = "VHDX BAT length exceeds clean-room creator limit";
+                return false;
+            }
+
+            std::vector<uint8_t> initBuf(0x300000U, 0); // [0..1M) headers/reg, [1M..2M) BAT, [2M..3M) metadata
+            std::memcpy(initBuf.data(), VHDX_FILE_IDENTIFIER, 8);
+
+            // VHDX Header 1 (0x10000) and Header 2 (0x20000) with valid Castagnoli CRC32C
+            auto writeVhdxHdr = [&](size_t off, uint64_t seq) {
+                VhdxHeader h{};
+                std::memcpy(h.signature, VHDX_HEADER_SIGNATURE, 4);
+                h.sequenceNumber = seq;
+                h.version = 1U;
+                h.logVersion = 0U;
+                h.logLength = 0U;
+                h.logOffset = 0ULL;
+                std::memcpy(initBuf.data() + off, &h, sizeof(h));
+                const uint32_t csum = titanhub::ComputeCrc32c(initBuf.data() + off, sizeof(h));
+                std::memcpy(initBuf.data() + off + 4, &csum, sizeof(csum));
+            };
+            writeVhdxHdr(0x10000U, 1ULL);
+            writeVhdxHdr(0x20000U, 2ULL);
+
+            // Region Table 1 (0x30000) & Region Table 2 (0x40000) with valid Castagnoli CRC32C
+            auto writeRegionTable = [&](size_t off) {
+                std::memcpy(initBuf.data() + off, VHDX_REGION_SIGNATURE, 4);
+                const uint32_t regCnt = 2U;
+                std::memcpy(initBuf.data() + off + 8, &regCnt, sizeof(regCnt));
+                VhdxRegionEntry e0{}, e1{};
+                std::memcpy(e0.guid, VHDX_BAT_GUID, 16);
+                e0.fileOffset = 0x100000ULL;
+                e0.length = static_cast<uint32_t>(batLen64);
+                e0.required = 1U;
+                std::memcpy(e1.guid, VHDX_METADATA_GUID, 16);
+                e1.fileOffset = 0x200000ULL;
+                e1.length = 65536U;
+                e1.required = 1U;
+                std::memcpy(initBuf.data() + off + 16, &e0, sizeof(e0));
+                std::memcpy(initBuf.data() + off + 16 + sizeof(e0), &e1, sizeof(e1));
+                const uint32_t regCsum = titanhub::ComputeCrc32c(initBuf.data() + off, 65536U);
+                std::memcpy(initBuf.data() + off + 4, &regCsum, sizeof(regCsum));
+            };
+            writeRegionTable(0x30000U);
+            writeRegionTable(0x40000U);
+
+            // Metadata Region at 0x200000
+            VhdxMetadataTableHeader mh{};
+            std::memcpy(mh.signature, VHDX_METADATA_SIGNATURE, 8);
+            mh.entryCount = 3U;
+            std::memcpy(initBuf.data() + 0x200000U, &mh, sizeof(mh));
+
+            VhdxMetadataEntry m0{}, m1{}, m2{};
+            std::memcpy(m0.itemId, VHDX_META_DISK_SIZE_GUID, 16); m0.offset = 4096U; m0.length = 8U; m0.isVirtualDisk = 1U; m0.isRequired = 1U;
+            std::memcpy(m1.itemId, VHDX_META_SECTOR_SIZE_GUID, 16); m1.offset = 4112U; m1.length = 4U; m1.isVirtualDisk = 1U; m1.isRequired = 1U;
+            std::memcpy(m2.itemId, VHDX_META_FILE_PARAMS_GUID, 16); m2.offset = 4128U; m2.length = 8U; m2.isRequired = 1U;
+            std::memcpy(initBuf.data() + 0x200000U + 32U, &m0, sizeof(m0));
+            std::memcpy(initBuf.data() + 0x200000U + 64U, &m1, sizeof(m1));
+            std::memcpy(initBuf.data() + 0x200000U + 96U, &m2, sizeof(m2));
+
+            const uint32_t fileParamBits = 0U; // Dynamic
+            std::memcpy(initBuf.data() + 0x200000U + 4096U, &virtualSizeBytes, sizeof(virtualSizeBytes));
+            std::memcpy(initBuf.data() + 0x200000U + 4112U, &sectorSize, sizeof(sectorSize));
+            std::memcpy(initBuf.data() + 0x200000U + 4128U, &blockSize, sizeof(blockSize));
+            std::memcpy(initBuf.data() + 0x200000U + 4132U, &fileParamBits, sizeof(fileParamBits));
+            return writeAll(initBuf);
+        }
+
+        case VirtualDiskFormat::VdiDynamic: {
+            const uint32_t blockSize = (blockOrClusterSize != 0U) ? blockOrClusterSize : (1024U * 1024U);
+            if (blockSize < 512U || blockSize > (256U * 1024U * 1024U) || (blockSize % 512U) != 0U) {
+                if (outError) *outError = "Invalid VDI blockSize";
+                return false;
+            }
+            const uint64_t totalBlocks64 = (virtualSizeBytes + blockSize - 1ULL) / blockSize;
+            if (totalBlocks64 == 0ULL || totalBlocks64 > (16ULL * 1024ULL * 1024ULL)) {
+                if (outError) *outError = "VDI totalBlocks out of range";
+                return false;
+            }
+            const uint32_t totalBlocks = static_cast<uint32_t>(totalBlocks64);
+            const uint64_t batBytes = static_cast<uint64_t>(totalBlocks) * sizeof(uint32_t);
+            uint64_t offsetData64 = 0;
+            if (!detail::AlignUp(512ULL + batBytes, 4096ULL, offsetData64) || offsetData64 > 0xFFFFFFFFULL) {
+                return false;
+            }
+            std::vector<uint8_t> initBuf(static_cast<size_t>(offsetData64), 0);
+
+            VdiHeader hdr{};
+            std::memcpy(hdr.text, VDI_TEXT_SIGNATURE, std::strlen(VDI_TEXT_SIGNATURE));
+            hdr.signature = VDI_IMAGE_SIGNATURE;
+            hdr.version = VDI_VERSION_1_1;
+            hdr.headerSize = sizeof(hdr);
+            hdr.imageType = static_cast<uint32_t>(VdiImageType::NormalDynamic);
+            hdr.offsetBlocks = 512U;
+            hdr.offsetData = static_cast<uint32_t>(offsetData64);
+            hdr.sectorSize = 512U;
+            hdr.diskSize = virtualSizeBytes;
+            hdr.blockSize = blockSize;
+            hdr.totalBlocks = totalBlocks;
+            hdr.allocatedBlocks = 0U;
+            std::memcpy(initBuf.data(), &hdr, sizeof(hdr));
+            std::memset(initBuf.data() + 512U, 0xFF, static_cast<size_t>(batBytes));
+            return writeAll(initBuf);
+        }
+
+        case VirtualDiskFormat::VmdkSparse: {
+            const uint32_t grainBytes = (blockOrClusterSize != 0U) ? blockOrClusterSize : (64U * 1024U);
+            if (grainBytes < 512U || (grainBytes % 512U) != 0U || !detail::IsPowerOfTwo(grainBytes / 512U)) {
+                if (outError) *outError = "Invalid VMDK grain size";
+                return false;
+            }
+            const uint64_t capacitySectors = virtualSizeBytes / 512ULL;
+            const uint64_t grainSectors = grainBytes / 512ULL;
+            const uint32_t numGtes = (grainBytes <= 8192U) ? 8U : 512U;
+            const uint64_t totalGrains = (capacitySectors + grainSectors - 1ULL) / grainSectors;
+            const uint64_t totalGts = (totalGrains + numGtes - 1ULL) / numGtes;
+            uint64_t gdPaddedBytes = 0;
+            if (!detail::AlignUp(totalGts * sizeof(uint32_t), 512ULL, gdPaddedBytes)) {
+                return false;
+            }
+            const uint64_t gdSector = 4ULL;
+            const uint64_t initBytes = (gdSector * 512ULL) + gdPaddedBytes;
+            std::vector<uint8_t> initBuf(static_cast<size_t>(initBytes), 0);
+
+            VmdkSparseHeader hdr{};
+            hdr.magicNumber = VMDK_SPARSE_MAGIC;
+            hdr.version = 1U;
+            hdr.flags = 3U;
+            hdr.capacity = capacitySectors;
+            hdr.grainSize = grainSectors;
+            hdr.numGTEsPerGT = numGtes;
+            hdr.gdOffset = gdSector;
+            hdr.overHead = initBytes / 512ULL;
+            hdr.singleEndLineChar = '\n';
+            hdr.nonEndLineChar = ' ';
+            hdr.doubleEndLineChar1 = '\r';
+            hdr.doubleEndLineChar2 = '\n';
+            std::memcpy(initBuf.data(), &hdr, sizeof(hdr));
+            return writeAll(initBuf);
+        }
+
+        case VirtualDiskFormat::Qcow2: {
+            const uint32_t clusterSize = (blockOrClusterSize != 0U) ? blockOrClusterSize : (64U * 1024U);
+            if (clusterSize < 512U || clusterSize > (2U * 1024U * 1024U) || !detail::IsPowerOfTwo(clusterSize)) {
+                if (outError) *outError = "Invalid QCOW2 cluster size";
+                return false;
+            }
+            uint32_t clusterBits = 0;
+            uint32_t tmp = clusterSize;
+            while (tmp > 1U) { tmp >>= 1U; ++clusterBits; }
+
+            std::vector<uint8_t> initBuf(static_cast<size_t>(clusterSize) * 2U, 0);
+            Qcow2Header hdr{};
+            hdr.magic = SwapBe32(QCOW2_MAGIC);
+            hdr.version = SwapBe32(3U);
+            hdr.clusterBits = SwapBe32(clusterBits);
+            hdr.size = SwapBe64(virtualSizeBytes);
+            hdr.cryptMethod = 0U;
+            hdr.l1Size = SwapBe32(1U);
+            hdr.l1TableOffset = SwapBe64(static_cast<uint64_t>(clusterSize));
+            std::memcpy(initBuf.data(), &hdr, sizeof(hdr));
+            return writeAll(initBuf);
+        }
+
+        default:
+            if (outError) *outError = "Unsupported target VirtualDiskFormat for creation";
+            return false;
+    }
+}
+
+inline bool ConvertVirtualDisk(const std::filesystem::path& srcPath,
+                               const std::filesystem::path& dstPath,
+                               VirtualDiskFormat dstFormat,
+                               std::string* outError = nullptr,
+                               uint32_t dstBlockOrClusterSize = 0U) {
+    auto src = OpenVirtualDisk(srcPath, outError, false);
+    if (!src) return false;
+
+    const uint64_t virtualSize = src->GetVirtualSize();
+    if (!CreateEmptyVirtualDisk(dstPath, dstFormat, virtualSize, outError, dstBlockOrClusterSize)) {
+        return false;
+    }
+
+    auto dst = OpenVirtualDisk(dstPath, outError, true);
+    if (!dst) return false;
+
+    const bool preserveSparseHoles =
+        (dstFormat == VirtualDiskFormat::VhdDynamic ||
+         dstFormat == VirtualDiskFormat::VhdxDynamic ||
+         dstFormat == VirtualDiskFormat::VdiDynamic ||
+         dstFormat == VirtualDiskFormat::VmdkSparse ||
+         dstFormat == VirtualDiskFormat::Qcow2);
+
+    constexpr size_t kChunkBytes = 65536U;
+    std::vector<uint8_t> buf(kChunkBytes, 0);
+    uint64_t offset = 0;
+    while (offset < virtualSize) {
+        const size_t step = static_cast<size_t>(std::min<uint64_t>(kChunkBytes, virtualSize - offset));
+        if (!src->ReadBytes(offset, step, buf.data())) {
+            if (outError) *outError = "ReadBytes failed during virtual disk conversion";
+            return false;
+        }
+        bool isAllZero = false;
+        if (preserveSparseHoles) {
+            isAllZero = true;
+            for (size_t i = 0; i < step; ++i) {
+                if (buf[i] != 0U) { isAllZero = false; break; }
+            }
+        }
+        if (!isAllZero) {
+            if (!dst->WriteBytes(offset, step, buf.data())) {
+                if (outError) *outError = "WriteBytes failed during virtual disk conversion";
+                return false;
+            }
+        }
+        offset += step;
+    }
+
+    if (!dst->Flush()) {
+        if (outError) *outError = "Flush failed after virtual disk conversion";
+        return false;
+    }
+    dst->Close();
+    src->Close();
+    return true;
 }
 
 } // namespace titanhub::vhd
